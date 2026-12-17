@@ -104,6 +104,25 @@ class Sample(unittest.TestCase):
                 d.step(frame, i, i / 15)
             self.assertEqual(len(d.events(d.tracks)), expected)
 
+    def test_clock_mask_preserves_other_regions(self):
+        def detect(x, y, ignore):
+            d = Detector(
+                Settings(
+                    mode=MODES[2], ignore_clock=ignore, minimum=1, persistence=2
+                )
+            )
+            events = []
+            for i in range(12):
+                frame = np.zeros((100, 200), np.uint8)
+                frame[y : y + 3, x + i * 2 : x + i * 2 + 3] = 180
+                events.extend(d.step(frame, i, i / 15))
+            events.extend(d.events(d.tracks))
+            return events
+
+        self.assertTrue(detect(10, 3, False))
+        self.assertFalse(detect(10, 3, True))
+        self.assertTrue(detect(80, 20, True))
+
     def test_resume(self):
         self.create()
 
@@ -200,6 +219,57 @@ class Sample(unittest.TestCase):
         self.assertIn("mudou", db.execute("SELECT error FROM files").fetchone()[0])
         db.close()
 
+    def test_review_before_evidence(self):
+        self.create()
+        session.run(self.folder)
+        db = session.connect(self.folder)
+        key, payload = db.execute("SELECT id,data FROM events").fetchone()
+        event = json.loads(payload)
+        for name in ("original", "ampliada", "clipe"):
+            event.pop(name, None)
+        with db:
+            db.execute(
+                "UPDATE events SET data=?,media=0 WHERE id=?",
+                (json.dumps(event), key),
+            )
+        db.close()
+
+        app = QApplication.instance() or QApplication([])
+        win = Window(self.root)
+        win.show()
+        try:
+            with patch(
+                "insect.ui.QFileDialog.getOpenFileName",
+                return_value=(str(self.folder / "sessao.db"), ""),
+            ):
+                win.open_session()
+            deadline = time.monotonic() + 20
+            while win.trace.image.isNull() and time.monotonic() < deadline:
+                app.processEvents()
+                time.sleep(0.01)
+            self.assertFalse(win.trace.image.isNull())
+            self.assertFalse(win.zoom.pixmap().isNull())
+            with patch("insect.ui.QDesktopServices.openUrl", return_value=True) as opened:
+                win.clip()
+                while win.worker and time.monotonic() < deadline:
+                    app.processEvents()
+                    time.sleep(0.01)
+                self.assertIsNone(win.worker)
+                opened.assert_called_once()
+            db = session.connect(self.folder)
+            saved, media = db.execute(
+                "SELECT data,media FROM events WHERE id=?", (key,)
+            ).fetchone()
+            db.close()
+            self.assertEqual(media, 1)
+            self.assertTrue((self.folder / json.loads(saved)["clipe"]).exists())
+        finally:
+            if win.worker:
+                win.cancel()
+                win.worker.wait()
+                app.processEvents()
+            win.close()
+
     def test_window(self):
         app = QApplication.instance() or QApplication([])
         win = Window(self.root)
@@ -226,6 +296,16 @@ class Sample(unittest.TestCase):
             win.start.click()
             win.pause.click()
             self.assertFalse(win.worker.ready.is_set())
+            self.assertTrue(win.tabs.isEnabled())
+            QTest.mouseClick(
+                win.tabs.tabBar(),
+                Qt.LeftButton,
+                pos=win.tabs.tabBar().tabRect(1).center(),
+            )
+            self.assertEqual(win.tabs.currentIndex(), 1)
+            self.assertTrue(win.refresh_button.isEnabled())
+            self.assertFalse(win.review_buttons[0].isEnabled())
+            self.assertIn("Mostrando", win.page_label.text())
             win.stop.click()
             wait(lambda: not win.worker)
             self.assertTrue(win.resume.isEnabled())

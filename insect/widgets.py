@@ -30,6 +30,7 @@ class Canvas(QWidget):
         super().__init__()
         self.setMinimumSize(310, 180)
         self.image = QPixmap()
+        self.empty_text = "Selecione uma gravação para visualizar"
         self.roi = (0, 0, 1, 1)
         self.anchor = None
         self.track = []
@@ -44,7 +45,7 @@ class Canvas(QWidget):
         p.fillRect(self.rect(), QColor("#090f17"))
         if self.image.isNull():
             p.drawText(
-                self.rect(), Qt.AlignCenter, "Selecione uma gravação para visualizar"
+                self.rect(), Qt.AlignCenter, self.empty_text
             )
             return
         r = self.bounds()

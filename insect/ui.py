@@ -41,6 +41,14 @@ from .video import gaps, ordered, paths, preview, probe
 from .widgets import STYLE, Canvas, Timeline
 from .worker import Worker
 
+LESS_FALSE_ALERTS = {
+    "noise": 20,
+    "minimum": 4,
+    "persistence": 8,
+    "speed": 150,
+    "contrast": 15,
+}
+
 
 def button(text, slot):
     b = QPushButton(text)
@@ -86,6 +94,7 @@ def clock():
 
 class Window(QMainWindow):
     loaded = Signal(int, object)
+    review_loaded = Signal(int, object)
 
     def __init__(self, root):
         super().__init__()
@@ -94,10 +103,16 @@ class Window(QMainWindow):
         self.pending = False
         self.videos = []
         self.events = []
+        self.review_offset = 0
+        self.review_page_size = 200
         self.serial = 0
+        self.review_serial = 0
         self.pool = QThreadPool(self)
         self.pool.setMaxThreadCount(1)
+        self.review_pool = QThreadPool(self)
+        self.review_pool.setMaxThreadCount(1)
         self.loaded.connect(self.show_frame)
+        self.review_loaded.connect(self.show_review_frame)
         self.setWindowTitle("Insect Detector")
         self.resize(1250, 820)
         self.setStyleSheet(STYLE)
@@ -116,6 +131,7 @@ class Window(QMainWindow):
         layout.addWidget(self.tabs, 1)
         self.build_sources()
         self.build_review()
+        self.tabs.currentChanged.connect(self.tab_changed)
         self.status = QLabel("Adicione vídeos ou abra uma análise salva.")
         self.status.setWordWrap(True)
         self.status.setMinimumWidth(470)
@@ -143,6 +159,7 @@ class Window(QMainWindow):
 
     def build_sources(self):
         page = QWidget()
+        self.sources_page = page
         self.tabs.addTab(page, "Gravações")
         layout = QHBoxLayout(page)
         left = QWidget()
@@ -212,11 +229,15 @@ class Window(QMainWindow):
             ("background", "Subtração de fundo"),
             ("flow", "Fluxo óptico"),
             ("gpu", "Tentar decodificar com CUDA"),
+            ("ignore_clock", "Ignorar relógio no canto superior esquerdo"),
         ]:
             box = QCheckBox(title)
             box.setChecked(True)
             form.addRow(box)
             self.options[name] = box
+        for name, value in LESS_FALSE_ALERTS.items():
+            self.options[name].setValue(value)
+        form.addRow(button("Menos falsos alertas", self.less_false_alarms))
         note = QLabel(
             "Horários locais estimados. Confira a origem antes de iniciar. "
             "O modo rápido usa um quadro a cada três e desliga o fluxo óptico."
@@ -234,6 +255,13 @@ class Window(QMainWindow):
         page = QWidget()
         self.tabs.addTab(page, "Ocorrências")
         layout = QVBoxLayout(page)
+        self.refresh_button = button("Atualizar ocorrências", self.refresh_review)
+        self.page_back = button("Página anterior", lambda: self.page_review(-1))
+        self.page_next = button("Próxima página", lambda: self.page_review(1))
+        self.page_back.setEnabled(False)
+        self.page_next.setEnabled(False)
+        self.page_label = QLabel()
+        row(layout, self.refresh_button, None, self.page_back, self.page_label, self.page_next)
         self.timeline = Timeline()
         self.timeline.selected.connect(self.jump)
         self.period = QLabel()
@@ -243,7 +271,7 @@ class Window(QMainWindow):
             [
                 "Horário",
                 "Categoria estimada",
-                "Suspeita",
+                "Pontuação heurística",
                 "Quadro",
                 "Posição",
                 "Revisão",
@@ -253,6 +281,7 @@ class Window(QMainWindow):
         self.listing.currentCellChanged.connect(self.show_event)
         layout.addWidget(self.listing, 1)
         self.trace = Canvas()
+        self.trace.empty_text = "Selecione uma ocorrência para visualizar"
         self.trace.setAttribute(Qt.WA_TransparentForMouseEvents)
         self.zoom = QLabel()
         self.zoom.setAlignment(Qt.AlignCenter)
@@ -263,15 +292,19 @@ class Window(QMainWindow):
         self.detail = QLabel("Selecione uma ocorrência.")
         self.detail.setWordWrap(True)
         layout.addWidget(self.detail)
-        row(
-            layout,
+        self.review_buttons = [
             button("Confirmar", lambda: self.review("Confirmada")),
             button("Descartar", lambda: self.review("Descartada")),
             button("Reabrir", lambda: self.review("Pendente")),
+        ]
+        self.export_button = button("Exportar CSV, JSON e HTML", self.export)
+        row(
+            layout,
+            *self.review_buttons,
             button("Ver clipe", self.clip),
             None,
             button("Pasta de resultados", self.results),
-            button("Exportar CSV, JSON e HTML", self.export),
+            self.export_button,
         )
 
     def stats(self):
@@ -302,7 +335,11 @@ class Window(QMainWindow):
 
     def controls(self):
         busy = self.worker is not None
-        self.tabs.setEnabled(not busy)
+        self.sources_page.setEnabled(not busy)
+        self.refresh_button.setEnabled(bool(self.folder) and (not busy or self.analyzing))
+        for action in self.review_buttons:
+            action.setEnabled(not busy)
+        self.export_button.setEnabled(not busy and bool(self.folder))
         self.open_job.setEnabled(not busy)
         self.start.setEnabled(not busy and any(not v.error for v in self.videos))
         self.pause.setEnabled(busy and self.analyzing)
@@ -466,6 +503,14 @@ class Window(QMainWindow):
         self.canvas.roi = (0, 0, 1, 1)
         self.canvas.update()
 
+    def less_false_alarms(self):
+        for name, value in LESS_FALSE_ALERTS.items():
+            self.options[name].setValue(value)
+        self.status.setText(
+            "Preset aplicado. Inicie uma nova análise curta para avaliar os alertas; "
+            "a análise salva mantém os parâmetros originais."
+        )
+
     def seek_changed(self):
         if not self.seek.isSliderDown():
             self.select_video()
@@ -528,6 +573,7 @@ class Window(QMainWindow):
             self.error(str(exc))
             return
         self.folder = folder
+        self.review_offset = 0
         self.count.setText("0 ocorrências")
         self.resume_session()
 
@@ -561,6 +607,7 @@ class Window(QMainWindow):
                 else:
                     widget.setValue(int(getattr(cfg, key)))
             self.folder = folder
+            self.review_offset = 0
             self.refresh()
             self.controls()
             self.tabs.setCurrentIndex(1)
@@ -570,33 +617,68 @@ class Window(QMainWindow):
         finally:
             db.close()
 
-    def refresh(self):
+    def tab_changed(self, index):
+        if index == 1 and self.folder and self.worker and self.analyzing:
+            self.review_offset = 0
+            self.refresh(live=True)
+
+    def refresh_review(self):
+        if self.folder:
+            self.refresh(live=bool(self.worker and self.analyzing))
+
+    def page_review(self, direction):
+        self.review_offset = max(0, self.review_offset + direction * self.review_page_size)
+        self.refresh(live=bool(self.worker and self.analyzing))
+
+    def refresh(self, live=False):
         db = session.connect(self.folder)
         try:
+            if live:
+                db.execute("PRAGMA busy_timeout=50")
             _, _, begin, end = session.info(db)
+            total = db.execute("SELECT count(*) FROM events").fetchone()[0]
+            self.review_offset = min(
+                self.review_offset,
+                ((total - 1) // self.review_page_size) * self.review_page_size
+                if total else 0,
+            )
             # Keep trajectories on disk until a row is selected.
             self.events = db.execute("""SELECT id,stamp,json_extract(data,'$.categoria'),
               json_extract(data,'$.suspeita'),json_extract(data,'$.frame'),
               json_extract(data,'$.x'),json_extract(data,'$.y'),status,
-              json_extract(data,'$.arquivo') FROM events ORDER BY stamp,id""").fetchall()
-            pending = db.execute("SELECT count(*) FROM files WHERE done=0").fetchone()[
-                0
-            ]
-            media = db.execute("SELECT count(*) FROM events WHERE media=0").fetchone()[
-                0
-            ]
-            self.pending = bool(pending or media)
-            self.resume.setEnabled(self.pending)
+              json_extract(data,'$.arquivo') FROM events """ + (
+                "ORDER BY id DESC" if live else "ORDER BY stamp,id"
+              ) + " LIMIT ? OFFSET ?", (self.review_page_size, self.review_offset)).fetchall()
+            if not live:
+                pending = db.execute("SELECT count(*) FROM files WHERE done=0").fetchone()[0]
+                media = db.execute("SELECT count(*) FROM events WHERE media=0").fetchone()[0]
+                self.pending = bool(pending or media)
+                self.resume.setEnabled(self.pending)
+        except session.sqlite3.OperationalError:
+            if not live:
+                raise
+            self.detail.setText("Banco ocupado. Clique em Atualizar ocorrências novamente.")
+            return
         finally:
             db.close()
         self.period.setText(
-            f"{begin}   →   {end}     •     Clique na linha do tempo para revisar"
+            f"{begin}   →   {end}     •     "
+            + (
+                "Mais recentes primeiro. Atualize para ver novos registros. "
+                "Revisão disponível após a análise."
+                if live else "Clique na linha do tempo para revisar esta página"
+            )
         )
+        first = self.review_offset + 1 if self.events else 0
+        last = self.review_offset + len(self.events)
+        self.page_label.setText(f"Mostrando {first}–{last} de {total}")
+        self.page_back.setEnabled(self.review_offset > 0)
+        self.page_next.setEnabled(last < total)
         self.timeline.points = [
             (datetime.fromisoformat(e[1]) - begin) / (end - begin) for e in self.events
         ]
         self.timeline.update()
-        self.count.setText(f"{len(self.events)} ocorrências")
+        self.count.setText(f"{total} ocorrências")
         self.listing.blockSignals(True)
         self.listing.setRowCount(0)
         self.listing.setRowCount(len(self.events))
@@ -609,7 +691,9 @@ class Window(QMainWindow):
                 [stamp, label, f"{score}/100", i, f"{x}, {y}", status, Path(path).name],
             )
         self.listing.blockSignals(False)
+        self.review_serial += 1
         self.trace.image = QPixmap()
+        self.trace.empty_text = "Selecione uma ocorrência para visualizar"
         self.trace.track = []
         self.trace.update()
         self.zoom.clear()
@@ -625,6 +709,8 @@ class Window(QMainWindow):
         row_id = self.listing.currentRow()
         if row_id < 0:
             return
+        self.review_serial += 1
+        token = self.review_serial
         db = session.connect(self.folder)
         try:
             data = db.execute(
@@ -635,21 +721,56 @@ class Window(QMainWindow):
             db.close()
         self.current = e
         self.trace.image = QPixmap()
+        self.trace.empty_text = "Carregando quadro do vídeo original…"
         self.zoom.clear()
         self.trace.track = e["trajetoria"]
-        if "original" in e:
+        if "original" in e and (self.folder / e["original"]).exists():
             self.trace.image = QPixmap(str(self.folder / e["original"]))
             self.zoom.setPixmap(
                 QPixmap(str(self.folder / e["ampliada"])).scaled(
                     270, 230, Qt.KeepAspectRatio, Qt.FastTransformation
                 )
             )
+        else:
+            video = next((v for v in self.videos if v.path == e["arquivo"]), None)
+            if video:
+                def read():
+                    try:
+                        image = preview(video, e["segundos"])
+                    except Exception:
+                        logging.exception("Prévia da ocorrência indisponível")
+                        image = None
+                    self.review_loaded.emit(token, image)
+
+                self.review_pool.clear()
+                self.review_pool.start(read)
+            else:
+                self.trace.empty_text = "Vídeo original não encontrado."
         self.trace.update()
         self.detail.setText(
             f"{e['velocidade']} px/s • {e['area_media']} px² • "
             f"{len(e['trajetoria'])} observações • Hipótese sem identificação de espécie. "
             + e.get("erro", "")
         )
+
+    def show_review_frame(self, token, image):
+        if token != self.review_serial:
+            return
+        if image is None:
+            self.trace.empty_text = "Prévia indisponível. Confira o vídeo original."
+            self.trace.update()
+            return
+        h, w = image.shape[:2]
+        self.trace.image = QPixmap.fromImage(
+            QImage(image.data, w, h, image.strides[0], QImage.Format_BGR888).copy()
+        )
+        x, y = self.current["x"], self.current["y"]
+        left, top = max(0, x - 48), max(0, y - 48)
+        patch = self.trace.image.copy(left, top, min(97, w - left), min(97, h - top))
+        self.zoom.setPixmap(
+            patch.scaled(270, 230, Qt.KeepAspectRatio, Qt.FastTransformation)
+        )
+        self.trace.update()
 
     def review(self, status):
         n = self.listing.currentRow()
@@ -663,10 +784,39 @@ class Window(QMainWindow):
             self.listing.item(n, 5).setText(status)
 
     def clip(self):
-        if self.listing.currentRow() >= 0 and "clipe" in self.current:
-            QDesktopServices.openUrl(
-                QUrl.fromLocalFile(str(self.folder / self.current["clipe"]))
-            )
+        n = self.listing.currentRow()
+        if n < 0 or self.worker:
+            return
+        event = self.current
+        if "clipe" in event and (self.folder / event["clipe"]).exists():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.folder / event["clipe"])))
+            return
+        key = self.events[n][0]
+        folder = self.folder
+
+        def generate(worker):
+            db = session.connect(folder)
+            try:
+                payload = db.execute("SELECT data FROM events WHERE id=?", (key,)).fetchone()
+                current = json.loads(payload[0])
+                videos, _, _, _ = session.info(db)
+                current.update(report.evidence(folder, key, current, {v.path: v for v in videos}, worker.check))
+                with db:
+                    db.execute(
+                        "UPDATE events SET data=?,media=1 WHERE id=?",
+                        (json.dumps(current), key),
+                    )
+                return current
+            finally:
+                db.close()
+
+        def open_clip(current):
+            if self.listing.currentRow() == n:
+                self.show_event()
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder / current["clipe"])))
+            self.status.setText("Clipe aberto no reprodutor padrão.")
+
+        self.launch(generate, open_clip, "Gerando clipe da ocorrência…")
 
     def results(self):
         if self.folder:
@@ -700,6 +850,8 @@ class Window(QMainWindow):
             return
         self.pool.clear()
         self.pool.waitForDone()
+        self.review_pool.clear()
+        self.review_pool.waitForDone()
         self.gpu.kill()
         self.gpu.waitForFinished(1000)
         event.accept()

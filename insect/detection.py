@@ -23,6 +23,7 @@ class Settings:
     flow: bool = True
     background: bool = True
     difference: bool = True
+    ignore_clock: bool = False
     gpu: bool = True
 
     @property
@@ -69,6 +70,12 @@ class Detector:
             return []
         contrast = cv.absdiff(gray, cv.blur(gray, (9, 9)))
         mask &= cv.compare(contrast, c.contrast, cv.CMP_GE)
+        if c.ignore_clock:
+            full_h, full_w = self.full_shape
+            left, top = self.offset
+            clock_w = max(0, min(gray.shape[1], int(full_w * 0.32) - left))
+            clock_h = max(0, min(gray.shape[0], int(full_h * 0.08) - top))
+            mask[:clock_h, :clock_w] = 0
         if cv.countNonZero(mask) > max(2000, gray.size * 0.12):
             self.overloads += 1
             return []
@@ -121,6 +128,7 @@ class Detector:
 
     def step(self, gray, i, t):
         h, w = gray.shape
+        self.full_shape = (h, w)
         x, y, right, bottom = self.cfg.roi
         self.offset = int(x * w), int(y * h)
         gray = gray[
