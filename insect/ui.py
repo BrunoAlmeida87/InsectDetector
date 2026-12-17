@@ -52,10 +52,12 @@ FILTERS = {
     "Todas": ("1", ()),
 }
 PROBABILITY = "json_extract(data,'$.probabilidade')"
+SCORE = "json_extract(data,'$.suspeita')"
+LABELS = {"Confirmada": "Confirmada", "Descartada": "Falso positivo", "Pendente": "Pendente"}
 ORDERS = {
     "Cronológica": "stamp,id",
     "Maior probabilidade": f"{PROBABILITY} IS NULL,{PROBABILITY} DESC,stamp,id",
-    "Maior pontuação": "json_extract(data,'$.suspeita') DESC,stamp,id",
+    "Maior pontuação": f"{SCORE} DESC,stamp,id",
 }
 
 
@@ -420,6 +422,10 @@ class Window(QMainWindow):
             shortcut.activated.connect(
                 lambda status=status: self.review(status, advance=True)
             )
+        for key, step in ((Qt.Key_Left, -1), (Qt.Key_Right, 1)):
+            shortcut = QShortcut(QKeySequence(key), page)
+            shortcut.setContext(Qt.WidgetWithChildrenShortcut)
+            shortcut.activated.connect(lambda step=step: self.step_review(step))
         self.refresh_button = button("Atualizar ocorrências", self.refresh_review)
         self.page_back = button("Página anterior", lambda: self.page_review(-1))
         self.page_next = button("Próxima página", lambda: self.page_review(1))
@@ -437,6 +443,20 @@ class Window(QMainWindow):
         )
         self.filter.currentIndexChanged.connect(self.restart_review)
         self.order.currentIndexChanged.connect(self.restart_review)
+        self.score_low, self.score_high = QSpinBox(), QSpinBox()
+        for spin, value in ((self.score_low, 0), (self.score_high, 100)):
+            spin.setRange(0, 100)
+            spin.setValue(value)
+            spin.setToolTip(
+                "Mostra só as ocorrências com pontuação heurística nesta faixa. "
+                "Ex.: de 90 a 100 para ver só as mais fortes."
+            )
+            spin.valueChanged.connect(self.restart_review)
+        self.mark_all_button = button("Marcar lista inteira…", self.mark_all)
+        self.mark_all_button.setToolTip(
+            "Marca de uma vez todas as ocorrências do filtro atual (todas as páginas), "
+            "por exemplo todas as de pontuação baixa como falso positivo."
+        )
         self.train_button = button("Treinar modelo", self.train)
         self.train_button.setToolTip(
             "Aprende com as marcações Confirmar e Falso positivo de todas as análises salvas."
@@ -448,7 +468,9 @@ class Window(QMainWindow):
         )
         row(layout, self.refresh_button, QLabel("Mostrar"), self.filter, QLabel("Ordem"),
             self.order, None, self.train_button, self.reevaluate_button)
-        row(layout, None, self.page_back, self.page_label, self.page_next)
+        row(layout, QLabel("Pontuação de"), self.score_low, QLabel("até"),
+            self.score_high, self.mark_all_button, None, self.page_back,
+            self.page_label, self.page_next)
         self.timeline = Timeline()
         self.timeline.selected.connect(self.timeline_jump)
         self.period = QLabel()
@@ -465,6 +487,11 @@ class Window(QMainWindow):
                 "Prob. modelo",
                 "Arquivo",
             ]
+        )
+        self.listing.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.listing.setToolTip(
+            "Ctrl+clique ou Shift+clique seleciona várias; Ctrl+A seleciona a página. "
+            "V, F e R marcam todas as selecionadas. ← e → passam de uma ocorrência para outra."
         )
         self.listing.currentCellChanged.connect(self.show_event)
         layout.addWidget(self.listing, 1)
@@ -957,8 +984,17 @@ class Window(QMainWindow):
             self.review_offset = 0
             self.refresh_review()
 
-    def refresh(self, live=False, select=0):
+    def criteria(self):
+        """Condição SQL do filtro de revisão e da faixa de pontuação."""
         where, params = FILTERS[self.filter.currentText()]
+        low, high = sorted((self.score_low.value(), self.score_high.value()))
+        if (low, high) != (0, 100):
+            where = f"({where}) AND {SCORE} BETWEEN ? AND ?"
+            params = (*params, low, high)
+        return where, params
+
+    def refresh(self, live=False, select=0):
+        where, params = self.criteria()
         order = "id DESC" if live else ORDERS[self.order.currentText()]
         db = session.connect(self.folder)
         try:
@@ -1055,8 +1091,28 @@ class Window(QMainWindow):
             self.jump(min(select, len(self.events) - 1))
 
     def jump(self, index):
-        self.listing.selectRow(index)
+        self.listing.selectionModel().setCurrentIndex(
+            self.listing.model().index(index, 0),
+            self.listing.selectionModel().SelectionFlag.ClearAndSelect
+            | self.listing.selectionModel().SelectionFlag.Rows,
+        )
         self.listing.scrollToItem(self.listing.item(index, 0))
+
+    def step_review(self, step):
+        """Vai para a ocorrência anterior ou seguinte, mudando de página se preciso."""
+        n = self.listing.currentRow()
+        if not self.events:
+            return
+        live = bool(self.worker and self.analyzing)
+        target = n + step if n >= 0 else 0
+        if 0 <= target < len(self.events):
+            self.jump(target)
+        elif target >= len(self.events) and self.page_next.isEnabled():
+            self.review_offset += self.review_page_size
+            self.refresh(live=live)
+        elif target < 0 and self.page_back.isEnabled():
+            self.review_offset = max(0, self.review_offset - self.review_page_size)
+            self.refresh(live=live, select=self.review_page_size - 1)
 
     def timeline_jump(self, index):
         """Abre a página que contém a ocorrência clicada na linha do tempo."""
@@ -1173,18 +1229,88 @@ class Window(QMainWindow):
 
     def review(self, status, advance=False):
         n = self.listing.currentRow()
-        if n >= 0 and self.folder and self.worker is None:
-            db = session.connect(self.folder)
+        if n < 0 or not self.folder or self.worker is not None:
+            return
+        rows = sorted({index.row() for index in self.listing.selectionModel().selectedRows()})
+        if len(rows) > 1:
+            answer = QMessageBox.question(
+                self,
+                "Marcar selecionadas",
+                f"Marcar as {len(rows)} ocorrências selecionadas como {LABELS[status]}?",
+            )
+            if answer != QMessageBox.Yes:
+                return
+        else:
+            rows = [n]
+        db = session.connect(self.folder)
+        try:
             with db:
-                db.execute(
-                    "UPDATE events SET status=? WHERE id=?", (status, self.events[n][0])
+                db.executemany(
+                    "UPDATE events SET status=? WHERE id=?",
+                    [(status, self.events[r][0]) for r in rows],
                 )
+        finally:
             db.close()
-            self.listing.item(n, 5).setText(status)
-            if advance and n + 1 < self.listing.rowCount():
-                self.jump(n + 1)
-            elif advance and self.page_next.isEnabled():
-                self.page_review(1)
+        for r in rows:
+            self.listing.item(r, 5).setText(status)
+        if len(rows) > 1:
+            self.status.setText(
+                f"{len(rows)} ocorrências marcadas como {LABELS[status]}. "
+                "Clique em Treinar modelo para o filtro aprender com elas."
+            )
+        elif advance and n + 1 < self.listing.rowCount():
+            self.jump(n + 1)
+        elif advance and self.page_next.isEnabled():
+            self.page_review(1)
+
+    def mark_all(self):
+        """Marca todas as ocorrências do filtro atual, em todas as páginas."""
+        if not self.folder or self.worker is not None:
+            return
+        where, params = self.criteria()
+        db = session.connect(self.folder)
+        try:
+            total = db.execute(f"SELECT count(*) FROM events WHERE {where}", params).fetchone()[0]
+        finally:
+            db.close()
+        status = self.choose_mark(total) if total else None
+        if status is None:
+            return
+        db = session.connect(self.folder)
+        try:
+            with db:
+                changed = db.execute(
+                    f"UPDATE events SET status=? WHERE {where}", (status, *params)
+                ).rowcount
+        finally:
+            db.close()
+        self.refresh()
+        self.status.setText(
+            f"{changed} ocorrências marcadas como {LABELS[status]}. "
+            "Clique em Treinar modelo para o filtro aprender com elas."
+        )
+
+    def choose_mark(self, total):
+        box = QMessageBox(self)
+        box.setWindowTitle("Marcar lista inteira")
+        box.setText(
+            f"Marcar todas as {total} ocorrências do filtro atual "
+            f"(“{self.filter.currentText()}”, pontuação "
+            f"{min(self.score_low.value(), self.score_high.value())}–"
+            f"{max(self.score_low.value(), self.score_high.value())}) como:"
+        )
+        box.setInformativeText(
+            "Marque em lote só o que você conferiu: uma ocorrência real marcada como "
+            "falso positivo ensina o modelo a descartar insetos parecidos."
+        )
+        choices = {
+            box.addButton("Falso positivo", QMessageBox.AcceptRole): "Descartada",
+            box.addButton("Confirmada", QMessageBox.AcceptRole): "Confirmada",
+            box.addButton("Pendente", QMessageBox.AcceptRole): "Pendente",
+        }
+        box.addButton(QMessageBox.Cancel)
+        box.exec()
+        return choices.get(box.clickedButton())
 
     def clip(self):
         n = self.listing.currentRow()
