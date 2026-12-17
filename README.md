@@ -6,7 +6,7 @@ Aplicativo desktop em português do Brasil para localizar movimentos pequenos em
 
 O clone do repositório contém o código-fonte. Para gerar `InsectDetector.exe`, siga [a receita de compilação](portable/README.md). O executável não está incluído no Git.
 
-Abra **InsectDetector.exe** com dois cliques. Ele já inclui o Python e as dependências e funciona sem internet. Aguarde a extração temporária a cada abertura e reserve pelo menos 1 GB livre, além do espaço para os resultados. Ao fechar, os componentes temporários são removidos e as análises permanecem em `%LOCALAPPDATA%\InsectDetector`. Se a janela não aparecer, consulte `inicializacao.log` nessa pasta. O executável não tem assinatura digital.
+Abra **InsectDetector.exe** com dois cliques. Ele já inclui o Python e as dependências e funciona sem internet. Na primeira abertura os componentes são extraídos para `%LOCALAPPDATA%\InsectDetector\runtime`; as aberturas seguintes reutilizam essa cópia e ficam bem mais rápidas. Uma versão nova do executável substitui a cópia anterior automaticamente. Reserve pelo menos 1 GB livre, além do espaço para os resultados. As análises ficam em `%LOCALAPPDATA%\InsectDetector`. Se a janela não aparecer, consulte `inicializacao.log` nessa pasta. O executável não tem assinatura digital.
 
 Para testar o pacote, execute `InsectDetector.exe --self-test` no prompt e confira o resultado em inicializacao.log. Consulte [a receita de compilação](portable/README.md) para gerar o executável a partir do código.
 
@@ -35,38 +35,81 @@ Copie o projeto com a pasta `wheels` e o instalador offline do Python para o com
 3. Confira o relógio. O aplicativo procura data e hora no nome (como 20260101_235955.mp4) ou na combinação pasta/data e nome/hora, depois consulta metadados de criação e por fim usa a última modificação como estimativa. Metadados com fuso são convertidos para a hora local do computador. Ajuste o fuso do Windows e use **Corrigir horário** para definir o início do arquivo selecionado. Isso não regrava o vídeo. Diferenças acima de meio segundo são sinalizadas como lacunas ou sobreposições. Cada arquivo sobreposto é analisado separadamente.
 4. Escolha **Início** e **Fim** após importar e corrigir horários. **Todos os vídeos** ajusta os campos à lista inteira; **Vídeo selecionado** usa só a gravação destacada. Para apontar um instante no vídeo, navegue pela prévia e clique em **Início ← prévia** ou **Fim ← prévia**. Os botões **30 min** e **1 h** definem o fim a partir do início. O resumo mostra quantos vídeos e quanto tempo de gravação entram na análise, além de avisar se parte do período está fora dos arquivos. O início está incluído e o fim fica de fora; para passar da meia-noite, avance a data final em um dia. Exemplo: 01/01/2026 22h até 02/01/2026 06h.
 5. Selecione uma linha, navegue pelo controle sob a prévia e arraste um retângulo na imagem. **Área inteira** restaura o quadro completo. A área é proporcional e vale para todos os vídeos da análise. Excluir relógios sobrepostos, vegetação e reflexos pode ajudar.
-6. Comece com um trecho curto em **Completo**. Clique em **Iniciar análise**. A janela permanece disponível para pausar, continuar e cancelar. Os parâmetros da sessão ficam fixos. CPU e GPU mostram o uso geral da máquina. A GPU aparece como traço quando nvidia-smi não fornece uma leitura.
-7. Abra **Ocorrências**. Clique em uma marca laranja ou linha da tabela. O traço sobre a prévia indica o percurso. A ampliação usa vizinho mais próximo e não inventa detalhes. **Ver clipe** reproduz o vídeo no próprio aplicativo, com pausa e busca. Com a aba de ocorrências ativa, pressione **F** para marcar falso positivo, **V** para confirmar ou **R** para reabrir; o atalho avança para a próxima linha ou página. Os botões fazem a mesma marcação sem avançar. Confirmar significa que a ocorrência interessa ao revisor.
+6. Comece com um trecho curto no perfil **Equilibrado** e modo **Completo**. Clique em **Iniciar análise**. A janela permanece disponível para pausar, continuar e cancelar. Os parâmetros da sessão ficam fixos. CPU e GPU mostram o uso geral da máquina. A GPU aparece como traço quando nvidia-smi não fornece uma leitura.
+7. Abra **Ocorrências**. Clique em uma marca laranja ou linha da tabela. O traço sobre a prévia indica o percurso. A ampliação usa vizinho mais próximo e não inventa detalhes. **Ver clipe** reproduz o vídeo no próprio aplicativo, com pausa e busca. Com a aba de ocorrências ativa, pressione **F** para marcar falso positivo, **V** para confirmar ou **R** para reabrir; o atalho avança para a próxima linha ou página. Os botões fazem a mesma marcação sem avançar. Confirmar significa que a ocorrência interessa ao revisor. Use **Mostrar** para filtrar por situação e **Ordem** para ver primeiro as de maior probabilidade ou pontuação. A linha do tempo mostra a densidade de ocorrências da análise inteira, com a página atual em destaque; clique nela para abrir a ocorrência mais próxima. Essas marcações também ensinam o programa: veja *Triagem aprendida com as suas revisões*.
 8. Clique em **Exportar CSV, JSON e HTML** após revisar. A exportação atualiza os três arquivos na pasta da sessão. Use **Pasta de resultados** para acessá-los. O CSV usa UTF-8 com BOM e ponto e vírgula. O HTML referencia as mídias por caminhos relativos. Mantenha a pasta junta e confira imagens e caminhos privados antes de compartilhar.
 
 ## Ajuste da detecção
+
+Escolha um **Perfil** no painel de opções. Ele preenche todos os limiares; alterar qualquer valor muda o perfil para *Personalizado*. O perfil não altera análises já criadas.
+
+| Perfil | Quando usar |
+| --- | --- |
+| Equilibrado (recomendado) | Ponto de partida. Filtra granulado, folhas, pixels quentes e ruído de compressão mantendo a maioria dos alvos. |
+| Menos falsos alertas | Cenas muito ruidosas, chuva ou muita vegetação. Perde mais alvos fracos e curtos. |
+| Alvos fracos (mais alertas) | Insetos distantes ou pouco contrastados. Gera mais alertas para revisar. |
 
 | Modo | Comportamento |
 | --- | --- |
 | Rápido | Decodifica a sequência e analisa um em cada três quadros, sem fluxo óptico. Pode perder passagens curtas. |
 | Completo | Analisa todos os quadros selecionados na resolução nativa. |
-| Alta sensibilidade | Analisa todos os quadros, reduz o limiar de movimento e aceita deslocamento de um pixel. Mantém o fundo por mais tempo. Pode gerar muitos alertas. |
+| Alta sensibilidade | Analisa todos os quadros, reduz o limiar de movimento e mantém o fundo por mais tempo. Pode gerar muitos alertas. |
 
-O detector usa luminância, compensação da variação média de luz, diferença entre quadros e um fundo atualizado por média móvel. O contraste local e os componentes conexos delimitam candidatos. O fluxo óptico esparso de Lucas-Kanade auxilia a associação por proximidade e velocidade. A persistência mínima e a rejeição de grandes contornos reduzem alertas de compressão e bordas. A prévia pode ser escalada. A análise principal preserva os pixels da região selecionada.
+O detector usa luminância, compensação da variação média de luz, diferença entre quadros e um fundo atualizado por média móvel. O contraste local e os componentes conexos delimitam candidatos. O fluxo óptico esparso de Lucas-Kanade auxilia a associação por proximidade e velocidade. A análise principal preserva os pixels da região selecionada.
 
-- Aumente a sensibilidade ou reduza contraste e ruído para buscar alvos fracos. Esses dois últimos limiares são medidos na escala de cinza de 0 a 255. O ruído define um piso para o limiar de diferença.
-- A área mínima e máxima é a quantidade de pixels conectados na máscara. Use mínimo 1 para alvos minúsculos. A área observada pode ser só parte do objeto.
-- A velocidade máxima em pixels por segundo limita a associação entre observações. Um limite baixo pode separar voos rápidos. A persistência é o número mínimo de observações de uma trajetória. Aumente-a se aparecerem muitos pontos isolados.
-- Deixe diferença e subtração de fundo ligadas no primeiro teste. Para comparar, desative uma por vez. Desligar fluxo óptico economiza processamento.
-- **Menos falsos alertas** aumenta os limiares de ruído, área e persistência e reduz a velocidade máxima de associação. Faça uma nova análise curta para avaliar a troca entre menos alertas e possíveis movimentos pequenos perdidos. O preset não altera sessões já criadas.
-- Nas novas análises iniciadas pela interface, os valores iniciais são conservadores. **Ignorar relógio no canto superior esquerdo** exclui os primeiros 40% da largura e 8% da altura do quadro; **Ignorar margens externas (5%)** exclui as bordas onde podem surgir artefatos de compressão. Desmarque essas opções se houver algo relevante nessas regiões. Sessões antigas preservam as opções com que foram criadas.
-- A pontuação de 0 a 100 combina observações, deslocamento e contraste. Não representa probabilidade. A categoria usa velocidade, área, contraste e irregularidade. Um movimento lento pode ser de um inseto voando longe. Movimentos grandes são filtrados, sem identificação específica de pessoas.
-- As marcações de revisão ficam salvas na sessão e aparecem na exportação. O detector não se ajusta automaticamente a elas; análises futuras usam os parâmetros escolhidos no início da sessão. Treinamento com exemplos confirmados e falsos positivos exigiria uma etapa específica de coleta e validação.
+### Como os falsos alertas são filtrados
 
-Para limitar o custo em cenas muito ruidosas, há limites de 300 candidatos por quadro e 400 trajetórias simultâneas. Máscaras excessivamente densas podem ser ignoradas. Há tolerância a perdas breves. Trajetórias são encerradas no limite de 1.800 observações e na troca de arquivo. Um mesmo objeto pode gerar mais de uma ocorrência. A câmera deve permanecer fixa.
+Nas gravações noturnas a maior parte dos alertas falsos vem de regiões que oscilam sozinhas: folhas ao vento, granulado do sensor, blocos da compressão que mudam a cada quadro-chave e pixels quentes. Cada etapa abaixo descarta um desses padrões:
+
+- **Limiar adaptativo ao ruído local.** O quadro é dividido em blocos de 8 × 8 pixels e o programa mede quanto cada bloco varia sozinho entre quadros. Onde a imagem oscila muito, como na vegetação, o contraste exigido sobe; nas paredes paradas continua baixo. A medida sobe rápido numa rajada de vento e desce devagar.
+- **Áreas com movimento constante.** Células de 16 × 16 pixels que têm candidatos em mais de 30% dos quadros recentes não iniciam trajetórias. Assim pixels quentes, reflexos e folhas deixam de gerar ocorrências; algo que entra nessa área já sendo seguido continua sendo seguido.
+- **Fundo seletivo.** O fundo não é atualizado onde há movimento. Um inseto lento não é absorvido enquanto anda, e um borrão parado é incorporado em segundos.
+- **Picos de candidatos.** Num quadro com muito mais candidatos do que o normal da cena (quadro-chave, flash), as trajetórias existentes continuam, mas nenhuma nova começa. Uma troca dia/noite que dure mais de 30 quadros recomeça o fundo.
+- **Associação pela velocidade da própria trajetória.** O ponto seguinte precisa estar perto da posição prevista, com folga proporcional à velocidade recente. Algo parado não salta dezenas de pixels. Falhas de até meio segundo não dividem a trajetória.
+- **Validação da trajetória.** Para virar ocorrência, a trajetória precisa ter deslocamento líquido mínimo e coerência mínima (deslocamento sobre percurso em janelas de 8 observações, o que aceita voos curvos e rejeita tremores). O alvo precisa ter sido visto em ao menos 40% dos quadros, nenhum salto pode responder sozinho por mais da metade do percurso, e a trajetória não pode ficar parada a maior parte do tempo dando saltos entre posições fixas. Trajetórias paradas por 15 observações são encerradas.
+
+Comparativo em três cenas noturnas sintéticas com gabarito (`python -m tests.benchmark`): textura de parede, folhas ao vento, granulado, compressão H.264, pixels quentes, relógio e mudança de exposição, com seis insetos de tipos diferentes em cada cena, um minuto por cena.
+
+| Configuração | Falsos alertas (3 min) | Insetos encontrados |
+| --- | --- | --- |
+| Versão anterior | 7.272 | 12 de 18 |
+| Equilibrado | 1 | 16 de 18 |
+| Menos falsos alertas | 0 | 11 de 18 |
+| Alvos fracos | 22 | 17 de 18 |
+
+Os números servem para comparar versões. Cenas reais têm outros ruídos: confirme com trechos revisados da sua câmera.
+
+### Parâmetros
+
+- **Sensibilidade**, **Contraste mín.** e **Ruído** controlam a diferença exigida, na escala de cinza de 0 a 255. O ruído define um piso para o limiar.
+- **Área mín. e máx.** é a quantidade de pixels conectados na máscara. Área 1 aceita alvos de um pixel, mas também muito mais granulado.
+- **Vel. máx.** limita a associação entre observações. **Persistência** é o número mínimo de observações.
+- **Deslocamento mín.** é a distância líquida percorrida, em pixels. **Coerência mín.** é a continuidade do movimento, de 0 a 100%.
+- Deixe diferença e subtração de fundo ligadas. Desligar o fluxo óptico economiza processamento. **Ignorar relógio** exclui os primeiros 40% da largura e 8% da altura; **Ignorar margens** exclui 5% de cada borda.
+- A pontuação de 0 a 100 combina observações, deslocamento, contraste e coerência. Não é probabilidade. A categoria usa velocidade, área, contraste e irregularidade; o limite entre voo e caminhada é relativo à largura do quadro. Movimentos grandes são filtrados, sem identificação de pessoas.
+
+Para limitar o custo, há limites de 300 candidatos por quadro e 400 trajetórias simultâneas. Trajetórias são encerradas no limite de 1.800 observações e na troca de arquivo. A câmera deve permanecer fixa.
+
+## Triagem aprendida com as suas revisões
+
+As marcações **Confirmar (V)** e **Falso positivo (F)** ensinam o programa a reconhecer o que você considera falso na sua câmera.
+
+1. Revise ao menos 10 ocorrências de cada tipo; mais é melhor, de noites e análises diferentes.
+2. Na aba **Ocorrências**, clique em **Treinar modelo**. O treino usa as marcações de todas as análises salvas e mostra, por validação cruzada, quanto o corte sugerido mantém das confirmadas e quanto remove dos falsos. O corte sugerido é o maior que manteve 95% das confirmadas.
+3. Novas análises calculam a **probabilidade** de cada ocorrência (coluna *Prob. modelo*). Com **Corte do modelo** acima de zero, as ocorrências abaixo do corte ficam como **Filtradas**: continuam salvas e visíveis em *Mostrar → Filtradas pelo modelo*, mas não aparecem na lista principal e não geram imagens nem clipes, o que também economiza tempo e disco.
+4. **Reavaliar com modelo** aplica o modelo atual e o corte a uma análise já feita. Marcações feitas por você nunca mudam.
+
+O modelo é uma regressão logística sobre medidas da trajetória: duração, deslocamento, coerência, paradas, regularidade dos passos, curvas, velocidade, área, contraste e erro de previsão. Ele fica em `modelo.json` na pasta do aplicativo, e cada análise guarda a cópia com que foi criada. Treine de novo depois de revisar mais ocorrências.
 
 ## Armazenamento e retomada
 
 Cada análise ganha uma pasta datada em `%LOCALAPPDATA%\InsectDetector` no Windows ou `~/InsectDetector` no Linux. O arquivo insect.log com rotação registra erros e avisos. Os bancos SQLite contêm parâmetros, caminhos, relógios, progresso e revisões. Abra apenas sessões de origem confiável.
 
+- **Vídeos em paralelo** analisa vários arquivos ao mesmo tempo, um por processo. *Automático* usa metade dos núcleos, até 4. O resultado é idêntico ao da análise sequencial, porque as trajetórias já são encerradas na troca de arquivo. Cada processo usa memória própria.
 - **Pausar** mantém a tarefa em memória. **Cancelar** interrompe e preserva o progresso da análise. Aguarde a interrupção antes de fechar. Depois use **Abrir análise**, escolha sessao.db e pressione **Retomar análise salva**. Para mudar opções, inicie outra análise.
 - Após cancelar durante a detecção, a aba **Ocorrências** mostra os registros em páginas de 200. A imagem e o zoom são lidos do vídeo original ao selecionar uma linha. **Ver clipe** gera o clipe da ocorrência escolhida sob demanda e o reproduz dentro do aplicativo, sem esperar a etapa final de evidências. Os vídeos originais devem continuar no mesmo caminho.
-- O detector grava estado e trajetórias a cada 600 quadros, ao cancelar e no fim de cada arquivo. Após uma queda pode repetir trabalho desde a última gravação. A retomada relê o início do arquivo em curso para manter a numeração exata e pula a detecção já salva. Não mova, altere ou renomeie os originais.
+- O detector grava estado, trajetórias e ocorrências juntos a cada 30 segundos, ao cancelar e no fim de cada arquivo, em transações curtas. O banco usa o modo WAL, que permite consultar as ocorrências enquanto a análise grava. Após uma queda pode repetir até 30 segundos de trabalho por arquivo. A retomada relê o início do arquivo em curso para manter a numeração exata e pula a detecção já salva. Não mova, altere ou renomeie os originais.
+- Análises criadas por versões anteriores são atualizadas ao abrir e retomam com os filtros e parâmetros com que foram criadas.
 - A barra reserva 85% para análise e 15% para evidências. O tempo restante é aproximado. A contagem durante o processamento reflete eventos já gravados. Falhas de leitura são registradas e o programa segue para os próximos arquivos. Consulte o log e inicie outra sessão após corrigir uma falha.
 - Para cada evento o quadro representativo é o de maior contraste da trajetória. A posição parte do canto superior esquerdo e a numeração começa em zero. São gravados PNG original, recorte ampliado 5× e MP4 sem áudio de até cinco segundos de cada lado. O clipe pode incluir contexto fora do filtro, usando arquivos adjacentes da sessão. Lacunas são omitidas. O clipe usa a taxa nominal do vídeo de origem, portanto taxas variáveis ou diferentes entre segmentos podem alterar a duração de reprodução.
 - Reserve espaço em disco. Milhares de eventos com imagens Full HD e clipes podem ocupar dezenas de GB. Faça um teste curto antes da noite inteira. A opção CUDA tenta decodificação NVIDIA via FFmpeg quando suportada pelo pacote, driver e codec. O detector OpenCV roda na CPU. A falta de CUDA não impede a análise.
@@ -81,10 +124,12 @@ No Windows, após instalar, execute no terminal da pasta do projeto
 .venv\Scripts\python -m tests.long_run
 ```
 
-O primeiro comando cria uma gravação em `.amostras` com pontos, voo irregular, rastejamento, poeira, ruído, iluminação variável e um retângulo grande. O segundo executa os testes automatizados, inclusive a janela Qt em modo offscreen. O último é opcional e gera um vídeo estático temporário de 12 h a 15 FPS, 64 × 48. Verifica ordem e contagem dos 648 mil quadros e ausência de eventos.
+O primeiro comando cria uma gravação em `.amostras` com pontos, voo irregular, rastejamento, poeira, ruído, iluminação variável e um retângulo grande. O segundo executa os testes automatizados, inclusive a janela Qt em modo offscreen. O segundo inclui processamento paralelo, retomada de análises antigas, modelo de triagem e uma cena noturna com falsos alertas. O último é opcional e gera um vídeo estático temporário de 12 h a 15 FPS, 64 × 48. Verifica ordem e contagem dos 648 mil quadros e ausência de eventos.
+
+Para comparar configurações de detecção, execute `.venv\Scripts\python -m tests.benchmark`. O script gera três cenas noturnas com gabarito e imprime falsos alertas e insetos encontrados de cada perfil; passe parte do nome para rodar só alguns, por exemplo `-m tests.benchmark Equilibrado`.
 
 Em Linux com Python 3.12, use `python -m venv .venv`, `.venv/bin/python -m pip install -r requirements.txt` e `.venv/bin/python -m unittest discover -v`. Em uma sessão gráfica, execute `.venv/bin/python main.py`.
 
-O pacote insect separa leitura e horários (video), movimento e associação (detection), persistência (session), evidências e exportação (report), processamento assíncrono (worker) e interface (ui e widgets). O método Detector.events é o ponto de partida para acrescentar classificação complementar após validar um modelo em gravações reais rotuladas.
+O pacote insect separa leitura e horários (video), movimento e associação (detection), persistência e processamento paralelo (session), triagem aprendida (learning), evidências e exportação (report), processamento assíncrono (worker) e interface (ui e widgets).
 
 **Limites de validação.** Os testes sintéticos em Linux não garantem eficácia em cenas reais, velocidade em Full HD nem compatibilidade específica com Windows, RTX 2060 ou firmware da Tapo. Antes de confiar na triagem, compare trechos reais anotados manualmente com os resultados e registre movimentos perdidos e falsos alertas por hora.

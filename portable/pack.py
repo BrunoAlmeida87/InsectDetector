@@ -51,6 +51,8 @@ def build():
                 rel = name[6:]
                 if rel.startswith(("Lib/", "DLLs/")) or rel in (
                     "python.exe",
+                    # Processos de análise em paralelo rodam sem janela de console.
+                    "pythonw.exe",
                     "python312.dll",
                     "python3.dll",
                     "LICENSE.txt",

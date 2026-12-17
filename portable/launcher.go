@@ -1,10 +1,19 @@
 //go:build windows
 
 // This executable carries a ZIP of the local program and its private runtime.
+//
+// The runtime is extracted once to %LOCALAPPDATA%\InsectDetector\runtime\<id>,
+// where <id> identifies the exact ZIP contents, and reused on later launches.
+// Older versions are removed when a new one is installed. Extraction goes to a
+// temporary folder that is renamed only when complete, so an interrupted launch
+// never leaves a half-written runtime behind.
 package main
 
 import (
 	"archive/zip"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
@@ -39,6 +48,65 @@ func unpack(dir string, f *zip.File) error {
 	return closeErr
 }
 
+// identity hashes the ZIP directory (names, CRC-32 and sizes), which changes
+// whenever any packaged file changes, without reading the whole executable.
+func identity(archive *zip.ReadCloser) string {
+	h := sha256.New()
+	var buf [8]byte
+	for _, f := range archive.File {
+		io.WriteString(h, f.Name)
+		binary.LittleEndian.PutUint32(buf[:4], f.CRC32)
+		h.Write(buf[:4])
+		binary.LittleEndian.PutUint64(buf[:], f.UncompressedSize64)
+		h.Write(buf[:])
+	}
+	return hex.EncodeToString(h.Sum(nil))[:16]
+}
+
+func runtime(archive *zip.ReadCloser, data string) (string, error) {
+	base := filepath.Join(data, "runtime")
+	if err := os.MkdirAll(base, 0700); err != nil {
+		return "", err
+	}
+	id := identity(archive)
+	dir := filepath.Join(base, id)
+	ready := filepath.Join(dir, ".completo")
+	if _, err := os.Stat(ready); err == nil {
+		return dir, nil
+	}
+	tmp, err := os.MkdirTemp(base, id+".parcial-")
+	if err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(tmp) // no-op after a successful rename
+	for _, f := range archive.File {
+		if err := unpack(tmp, f); err != nil {
+			return "", err
+		}
+	}
+	if err := os.WriteFile(filepath.Join(tmp, ".completo"), []byte(id), 0600); err != nil {
+		return "", err
+	}
+	if err := os.Rename(tmp, dir); err != nil {
+		// Another launch finished first: use its copy. A folder without the
+		// marker is a leftover from an interrupted removal: replace it.
+		if _, statErr := os.Stat(ready); statErr != nil {
+			os.RemoveAll(dir)
+			if err := os.Rename(tmp, dir); err != nil {
+				return "", err
+			}
+		}
+	}
+	// Remove other versions and leftovers; folders still in use stay.
+	entries, _ := os.ReadDir(base)
+	for _, entry := range entries {
+		if entry.Name() != id {
+			os.RemoveAll(filepath.Join(base, entry.Name()))
+		}
+	}
+	return dir, nil
+}
+
 func run(test bool) error {
 	exe, err := os.Executable()
 	if err != nil {
@@ -49,16 +117,6 @@ func run(test bool) error {
 		return err
 	}
 	defer archive.Close()
-	dir, err := os.MkdirTemp("", "InsectDetector-")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(dir)
-	for _, f := range archive.File {
-		if err := unpack(dir, f); err != nil {
-			return err
-		}
-	}
 	data, err := os.UserCacheDir()
 	if err != nil {
 		return err
@@ -72,6 +130,11 @@ func run(test bool) error {
 		return err
 	}
 	defer log.Close()
+	dir, err := runtime(archive, data)
+	if err != nil {
+		return fmt.Errorf("Falha ao preparar o programa: %v", err)
+	}
+	archive.Close()
 	args := []string{"-B", "main.py"}
 	if test {
 		args = []string{"-B", "-m", "unittest", "discover", "-v"}
