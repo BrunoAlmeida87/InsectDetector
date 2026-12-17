@@ -80,7 +80,8 @@ func run(test bool) error {
 	cmd.Dir = dir
 	cmd.Stdout = log
 	cmd.Stderr = log
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	// CREATE_NO_WINDOW suppresses python.exe's console without hiding Qt windows.
+	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x08000000}
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("%v\nConsulte %s", err, log.Name())
 	}
