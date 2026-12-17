@@ -90,6 +90,8 @@ def clock():
     w = QDateTimeEdit(QDateTime.currentDateTime())
     w.setDisplayFormat("dd/MM/yyyy HH:mm:ss")
     w.setCalendarPopup(True)
+    w.setMinimumWidth(175)
+    w.setToolTip("Clique na data ou hora para editar; a seta abre o calendário.")
     return w
 
 
@@ -225,6 +227,9 @@ class Window(QMainWindow):
         self.stop = button("Cancelar", self.cancel)
         self.resume = button("Retomar análise salva", self.resume_session)
         row(layout, self.resume, None, self.stop, self.pause, self.start)
+        self.begin.dateTimeChanged.connect(self.update_period)
+        self.end.dateTimeChanged.connect(self.update_period)
+        self.grid.currentCellChanged.connect(self.update_period)
         self.controls()
         self.gpu = QProcess(self)
         self.gpu.readyReadStandardOutput.connect(self.gpu_value)
@@ -257,7 +262,19 @@ class Window(QMainWindow):
         self.grid.horizontalHeader().setSectionResizeMode(0, QHeaderView.Interactive)
         self.grid.setColumnWidth(0, 175)
         self.begin, self.end = clock(), clock()
-        row(main, QLabel("De"), self.begin, QLabel("até"), self.end, None)
+        self.all_period = button("Todos os vídeos", self.select_all_period)
+        self.selected_period = button("Vídeo selecionado", self.select_video_period)
+        self.start_at_preview = button("Início ← prévia", lambda: self.period_at_preview("begin"))
+        self.end_at_preview = button("Fim ← prévia", lambda: self.period_at_preview("end"))
+        self.period_info = QLabel("Adicione gravações para escolher o período.")
+        self.period_info.setObjectName("muted")
+        self.period_info.setWordWrap(True)
+        row(main, QLabel("Início"), self.begin, QLabel("Fim"), self.end,
+            self.all_period, self.selected_period)
+        row(main, self.start_at_preview, self.end_at_preview, None,
+            button("30 min", lambda: self.period_length(30)),
+            button("1 h", lambda: self.period_length(60)))
+        main.addWidget(self.period_info)
         split = QSplitter(Qt.Vertical)
         split.addWidget(self.grid)
         self.canvas = Canvas()
@@ -430,11 +447,12 @@ class Window(QMainWindow):
             action.setEnabled(not busy)
         self.export_button.setEnabled(not busy and bool(self.folder))
         self.open_job.setEnabled(not busy)
-        self.start.setEnabled(not busy and any(not v.error for v in self.videos))
+        self.start.setEnabled(not busy and self.period_coverage()[0] > 0)
         self.pause.setEnabled(busy and self.analyzing)
         self.stop.setEnabled(busy and self.cancellable)
         self.resume.setEnabled(not busy and self.pending)
         self.pause.setText("Pausar")
+        self.update_period()
 
     def launch(self, task, callback, message, analyzing=False, cancellable=True):
         self.callback = callback
@@ -558,15 +576,92 @@ class Window(QMainWindow):
         self.grid.blockSignals(False)
         valid = [v for v in self.videos if not v.error]
         if valid:
-            self.begin.setDateTime(QDateTime(valid[0].date.replace(microsecond=0)))
-            end = max(v.end for v in valid)
-            self.end.setDateTime(
-                QDateTime(
-                    end.replace(microsecond=0)
-                    + timedelta(seconds=int(bool(end.microsecond)))
-                )
-            )
+            self.select_all_period()
             self.grid.selectRow(0)
+        self.update_period()
+
+    def selected_video(self):
+        index = self.grid.currentRow()
+        if 0 <= index < len(self.videos) and not self.videos[index].error:
+            return self.videos[index]
+        return None
+
+    def set_period(self, begin, end):
+        self.begin.setDateTime(QDateTime(begin.replace(microsecond=0)))
+        self.end.setDateTime(QDateTime(
+            end.replace(microsecond=0)
+            + timedelta(seconds=int(bool(end.microsecond)))
+        ))
+
+    def select_all_period(self):
+        valid = [v for v in self.videos if not v.error]
+        if valid:
+            self.set_period(min(v.date for v in valid), max(v.end for v in valid))
+
+    def select_video_period(self):
+        video = self.selected_video()
+        if video:
+            self.set_period(video.date, video.end)
+
+    def period_at_preview(self, bound):
+        video = self.selected_video()
+        if not video:
+            return
+        seconds = max(0, video.duration - 1 / video.fps) * self.seek.value() / 1000
+        moment = (video.date + timedelta(seconds=seconds)).replace(microsecond=0)
+        if bound == "begin":
+            self.begin.setDateTime(QDateTime(moment))
+        else:
+            # The end is exclusive, so include the second visible in the preview.
+            self.end.setDateTime(QDateTime(moment + timedelta(seconds=1)))
+
+    def period_length(self, minutes):
+        self.end.setDateTime(self.begin.dateTime().addSecs(minutes * 60))
+
+    def period_coverage(self):
+        begin, end = self.begin.dateTime().toPython(), self.end.dateTime().toPython()
+        if begin >= end:
+            return 0, 0
+        durations = [
+            max(0, (min(v.end, end) - max(v.date, begin)).total_seconds())
+            for v in self.videos if not v.error
+        ]
+        return sum(seconds > 0 for seconds in durations), sum(durations)
+
+    def update_period(self, *args):
+        valid = [v for v in self.videos if not v.error]
+        selected = self.selected_video() is not None
+        self.all_period.setEnabled(bool(valid))
+        self.selected_period.setEnabled(selected)
+        self.start_at_preview.setEnabled(selected)
+        self.end_at_preview.setEnabled(selected)
+        if not valid:
+            message, warning = "Adicione gravações para escolher o período.", False
+        else:
+            begin, end = self.begin.dateTime().toPython(), self.end.dateTime().toPython()
+            count, duration = self.period_coverage()
+            if begin >= end:
+                message, warning = "O fim precisa ser posterior ao início.", True
+            elif not count:
+                message, warning = "Nenhum vídeo coincide com este período.", True
+            else:
+                message = (
+                    f"{count} de {len(valid)} vídeos • "
+                    f"{timedelta(seconds=round(duration))} de gravação • "
+                    f"janela de {end - begin}"
+                )
+                outside = (
+                    begin < min(v.date for v in valid) - timedelta(seconds=1)
+                    or end > max(v.end for v in valid) + timedelta(seconds=1)
+                )
+                warning = count < len(valid) or outside
+                if outside:
+                    message += " • parte do período está fora das gravações"
+
+        self.period_info.setText(message)
+        self.period_info.setStyleSheet("color:#ffbf70" if warning else "color:#9cb0c7")
+        if hasattr(self, "start"):
+            self.start.setEnabled(self.worker is None and self.period_coverage()[0] > 0)
 
     def correct(self):
         idx = self.grid.currentRow()

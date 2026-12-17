@@ -361,6 +361,44 @@ class Sample(unittest.TestCase):
                 app.processEvents()
             win.close()
 
+    def test_period_selection_across_midnight(self):
+        second = self.root / "20260102_000007.mp4"
+        generate(second, "dot")
+        app = QApplication.instance() or QApplication([])
+        win = Window(self.root)
+        win.show()
+        try:
+            win.add([self.path, second])
+            deadline = time.monotonic() + 20
+            while win.worker and time.monotonic() < deadline:
+                app.processEvents()
+                time.sleep(0.01)
+            self.assertIsNone(win.worker)
+            self.assertEqual(win.period_coverage()[0], 2)
+            self.assertIn("2 de 2 vídeos", win.period_info.text())
+            self.assertGreater(win.end.dateTime().toPython().date(),
+                               win.begin.dateTime().toPython().date())
+            win.grid.selectRow(0)
+            win.select_video_period()
+            self.assertEqual(win.period_coverage()[0], 1)
+            self.assertIn("1 de 2 vídeos", win.period_info.text())
+            win.seek.setValue(500)
+            win.period_at_preview("begin")
+            win.period_length(30)
+            self.assertEqual((win.end.dateTime().toPython() -
+                              win.begin.dateTime().toPython()).total_seconds(), 1800)
+            win.end.setDateTime(win.begin.dateTime().addSecs(-1))
+            self.assertFalse(win.start.isEnabled())
+            self.assertIn("posterior", win.period_info.text())
+            win.select_all_period()
+            self.assertTrue(win.start.isEnabled())
+        finally:
+            if win.worker:
+                win.cancel()
+                win.worker.wait()
+                app.processEvents()
+            win.close()
+
 
 if __name__ == "__main__":
     unittest.main()
