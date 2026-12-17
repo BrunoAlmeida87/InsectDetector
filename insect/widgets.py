@@ -1,6 +1,7 @@
 from PySide6.QtCore import QPoint, QRect, Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QWidget
+import numpy as np
 
 STYLE = """
 QWidget {background:#101720; color:#e3eaf5; font: 10pt "Segoe UI", "DejaVu Sans";}
@@ -97,34 +98,46 @@ class Canvas(QWidget):
 
 
 class Timeline(QWidget):
+    """Densidade de ocorrências na análise inteira; a página atual em destaque."""
+
     selected = Signal(int)
 
     def __init__(self):
         super().__init__()
         self.points = []
-        self.setFixedHeight(34)
+        self.page = (0, 0)
+        self.setFixedHeight(40)
         self.setCursor(Qt.PointingHandCursor)
         self.setToolTip("Clique para abrir a ocorrência mais próxima")
 
     def paintEvent(self, e):
         p = QPainter(self)
         p.fillRect(self.rect(), QColor("#182536"))
+        w, h = max(1, self.width()), self.height()
         p.setPen(QPen(QColor("#556d89"), 1))
         for i in range(25):
-            x = int(self.width() * i / 24)
-            p.drawLine(x, 24, x, 34)
-        p.setPen(QPen(QColor("#ffbf70"), 3))
-        for ratio in self.points:
-            x = int(ratio * (self.width() - 1))
-            p.drawLine(x, 4, x, 26)
+            x = int(w * i / 24)
+            p.drawLine(x, h - 8, x, h)
+        if not self.points:
+            return
+        # Uma coluna por pixel, altura em escala logarítmica: horários com
+        # milhares de ocorrências não escondem os que têm poucas.
+        bins = np.zeros(w, int)
+        page = np.zeros(w, bool)
+        start, end = self.page
+        for n, ratio in enumerate(self.points):
+            x = min(w - 1, max(0, int(ratio * (w - 1))))
+            bins[x] += 1
+            page[x] |= start <= n < end
+        top = np.log1p(bins.max())
+        for x in np.flatnonzero(bins):
+            height = 6 + int((h - 12) * np.log1p(bins[x]) / top)
+            p.setPen(QPen(QColor("#ffbf70" if page[x] else "#7c6a50"), 1))
+            p.drawLine(x, h - 4, x, h - 4 - height)
 
     def mousePressEvent(self, e):
-        if self.points:
-            self.selected.emit(
-                min(
-                    range(len(self.points)),
-                    key=lambda i: abs(
-                        self.points[i] * self.width() - e.position().toPoint().x()
-                    ),
-                )
-            )
+        if not self.points:
+            return
+        ratios = np.asarray(self.points)
+        target = e.position().x() / max(1, self.width() - 1)
+        self.selected.emit(int(np.argmin(np.abs(ratios - target))))

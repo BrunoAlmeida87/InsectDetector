@@ -130,16 +130,24 @@ def export(db, folder):
                 + escape(r["horario"] + " · " + r["categoria"])
                 + "</h2>"
             )
+            chance = (
+                f" · probabilidade {r['probabilidade']}%" if "probabilidade" in r else ""
+            )
             h.write(
                 escape(
                     f"{r['arquivo']} · quadro {r['frame']} · ({r['x']}, {r['y']}) "
-                    f"· suspeita {r['suspeita']}/100 · {r['revisao']}"
+                    f"· pontuação {r['suspeita']}/100{chance} · {r['revisao']}"
                 )
             )
             if "original" in r:
+                # Os nomes vêm do banco da sessão: escapar também os atributos
+                # impede que um sessao.db alterado injete código no relatório.
+                original, zoom, clip = (
+                    escape(str(r[k]), quote=True) for k in ("original", "ampliada", "clipe")
+                )
                 h.write(
-                    f'<p><a href="{r["original"]}"><img loading="lazy" src="{r["ampliada"]}"> Original</a> '
-                    f'<a href="{r["clipe"]}">Vídeo</a></p>'
+                    f'<p><a href="{original}"><img loading="lazy" src="{zoom}"> Original</a> '
+                    f'<a href="{clip}">Vídeo</a></p>'
                 )
             h.write(
                 "<details><summary>Trajetória [quadro, x, y]</summary>"

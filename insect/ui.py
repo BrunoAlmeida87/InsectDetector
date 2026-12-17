@@ -36,18 +36,26 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import report, session
-from .detection import MODES, Settings
+from . import learning, report, session
+from .detection import DEFAULT_PRESET, MODES, PRESETS, Settings
 from .video import gaps, ordered, paths, preview, probe
 from .widgets import STYLE, Canvas, Timeline
 from .worker import Worker
 
-LESS_FALSE_ALERTS = {
-    "noise": 20,
-    "minimum": 4,
-    "persistence": 8,
-    "speed": 150,
-    "contrast": 15,
+CUSTOM = "Personalizado"
+FILTERS = {
+    "Ativas (sem as filtradas)": ("status!=?", (learning.FILTERED,)),
+    "Pendentes": ("status='Pendente'", ()),
+    "Confirmadas": ("status='Confirmada'", ()),
+    "Falsos positivos": ("status='Descartada'", ()),
+    "Filtradas pelo modelo": ("status=?", (learning.FILTERED,)),
+    "Todas": ("1", ()),
+}
+PROBABILITY = "json_extract(data,'$.probabilidade')"
+ORDERS = {
+    "Cronológica": "stamp,id",
+    "Maior probabilidade": f"{PROBABILITY} IS NULL,{PROBABILITY} DESC,stamp,id",
+    "Maior pontuação": "json_extract(data,'$.suspeita') DESC,stamp,id",
 }
 
 
@@ -231,6 +239,7 @@ class Window(QMainWindow):
         self.end.dateTimeChanged.connect(self.update_period)
         self.grid.currentCellChanged.connect(self.update_period)
         self.controls()
+        self.model_status()
         self.gpu = QProcess(self)
         self.gpu.readyReadStandardOutput.connect(self.gpu_value)
         self.gpu_text = "—"
@@ -300,43 +309,92 @@ class Window(QMainWindow):
         options = QWidget()
         form = QFormLayout(options)
         form.addRow(QLabel("DETECÇÃO"))
+        self.preset = QComboBox()
+        self.preset.addItems([*PRESETS, CUSTOM])
+        self.preset.setToolTip(
+            "Perfis calibrados para cenas noturnas. Alterar um valor abaixo "
+            "muda o perfil para Personalizado."
+        )
+        self.preset.currentTextChanged.connect(self.apply_preset)
+        form.addRow("Perfil", self.preset)
         self.mode = QComboBox()
         self.mode.addItems(MODES)
         self.mode.setCurrentIndex(1)
         form.addRow("Modo", self.mode)
         self.options = {}
-        for name, title, lo, hi in [
-            ("sensitivity", "Sensibilidade", 1, 100),
-            ("minimum", "Área mín. (px²)", 1, 100000),
-            ("maximum", "Área máx. (px²)", 1, 1000000),
-            ("contrast", "Contraste mín.", 0, 255),
-            ("speed", "Vel. máx. (px/s)", 1, 5000),
-            ("persistence", "Persistência", 2, 600),
-            ("noise", "Ruído (0–255)", 1, 255),
+        defaults = Settings()
+        for name, title, lo, hi, tip in [
+            ("sensitivity", "Sensibilidade", 1, 100, "Maior valor aceita diferenças menores."),
+            ("minimum", "Área mín. (px²)", 1, 100000, "Use 1 só para alvos de um pixel: aumenta o ruído."),
+            ("maximum", "Área máx. (px²)", 1, 1000000, ""),
+            ("contrast", "Contraste mín.", 0, 255, "Diferença para a vizinhança, de 0 a 255."),
+            ("speed", "Vel. máx. (px/s)", 1, 5000, "Limita a ligação entre observações."),
+            ("persistence", "Persistência", 2, 600, "Observações mínimas de uma trajetória."),
+            ("noise", "Ruído (0–255)", 1, 255, "Piso do limiar de diferença."),
+            ("displacement", "Deslocamento mín. (px)", 0, 2000,
+             "Distância líquida mínima percorrida. Descarta tremores no lugar."),
+            ("coherence", "Coerência mín. (%)", 0, 100,
+             "Quão contínuo é o movimento em janelas curtas. Granulado e folhas ficam baixos."),
         ]:
             spin = QSpinBox()
             spin.setRange(lo, hi)
-            spin.setValue(int(getattr(Settings(), name)))
+            spin.setValue(int(getattr(defaults, name)))
+            spin.setToolTip(tip)
+            spin.valueChanged.connect(self.custom_preset)
             form.addRow(title, spin)
             self.options[name] = spin
-        for name, title in [
-            ("difference", "Diferença de quadros"),
-            ("background", "Subtração de fundo"),
-            ("flow", "Fluxo óptico"),
-            ("gpu", "Tentar decodificar com CUDA"),
-            ("ignore_clock", "Ignorar relógio no canto superior esquerdo"),
-            ("ignore_edges", "Ignorar margens externas (5%)"),
+        for name, title, tip in [
+            ("adaptive", "Limiar adaptativo ao ruído local",
+             "Mede quanto cada região oscila sozinha (granulado, folhas, compressão) "
+             "e exige mais contraste ali."),
+            ("clutter", "Ignorar áreas com movimento constante",
+             "Não inicia trajetórias onde há candidatos quase sempre: pixels quentes, "
+             "reflexos, vegetação."),
+            ("difference", "Diferença de quadros", ""),
+            ("background", "Subtração de fundo", ""),
+            ("flow", "Fluxo óptico", ""),
+            ("gpu", "Tentar decodificar com CUDA", ""),
+            ("ignore_clock", "Ignorar relógio no canto superior esquerdo", ""),
+            ("ignore_edges", "Ignorar margens externas (5%)", ""),
         ]:
             box = QCheckBox(title)
-            box.setChecked(True)
+            box.setChecked(getattr(defaults, name))
+            box.setToolTip(tip)
+            box.toggled.connect(self.custom_preset)
             form.addRow(box)
             self.options[name] = box
-        for name, value in LESS_FALSE_ALERTS.items():
-            self.options[name].setValue(value)
-        form.addRow(button("Menos falsos alertas", self.less_false_alarms))
+        form.addRow(QLabel("PROCESSAMENTO"))
+        workers = QSpinBox()
+        workers.setRange(0, 32)
+        workers.setValue(0)
+        workers.setSpecialValueText("Automático")
+        workers.setToolTip(
+            "Quantos vídeos analisar ao mesmo tempo, um por processo. Automático "
+            "usa metade dos núcleos, até 4. Cada processo usa memória própria."
+        )
+        form.addRow("Vídeos em paralelo", workers)
+        self.options["workers"] = workers
+        form.addRow(QLabel("TRIAGEM POR MODELO"))
+        self.model_info = QLabel()
+        self.model_info.setObjectName("muted")
+        self.model_info.setWordWrap(True)
+        form.addRow(self.model_info)
+        cutoff = QSpinBox()
+        cutoff.setRange(0, 95)
+        cutoff.setSingleStep(5)
+        cutoff.setSpecialValueText("Só mostrar")
+        cutoff.setSuffix("%")
+        cutoff.setToolTip(
+            "Ocorrências com probabilidade abaixo do corte são marcadas como "
+            "Filtradas: ficam salvas, mas fora da lista principal e sem gerar "
+            "imagens e clipes. Só mostrar calcula a probabilidade sem filtrar."
+        )
+        form.addRow("Corte do modelo", cutoff)
+        self.options["model_cutoff"] = cutoff
         note = QLabel(
             "Horários locais estimados. Confira a origem antes de iniciar. "
-            "O modo rápido usa um quadro a cada três e desliga o fluxo óptico."
+            "O modo rápido usa um quadro a cada três e desliga o fluxo óptico. "
+            "Faça um teste curto e revise antes de analisar a noite inteira."
         )
         note.setWordWrap(True)
         note.setObjectName("muted")
@@ -367,9 +425,31 @@ class Window(QMainWindow):
         self.page_back.setEnabled(False)
         self.page_next.setEnabled(False)
         self.page_label = QLabel()
-        row(layout, self.refresh_button, None, self.page_back, self.page_label, self.page_next)
+        self.filter = QComboBox()
+        self.filter.addItems(FILTERS)
+        self.filter.setToolTip("Ocorrências filtradas pelo modelo ficam fora da lista principal.")
+        self.order = QComboBox()
+        self.order.addItems(ORDERS)
+        self.order.setToolTip(
+            "Maior probabilidade coloca primeiro o que o modelo treinado considera "
+            "mais parecido com as ocorrências que você confirmou."
+        )
+        self.filter.currentIndexChanged.connect(self.restart_review)
+        self.order.currentIndexChanged.connect(self.restart_review)
+        self.train_button = button("Treinar modelo", self.train)
+        self.train_button.setToolTip(
+            "Aprende com as marcações Confirmar e Falso positivo de todas as análises salvas."
+        )
+        self.reevaluate_button = button("Reavaliar com modelo", self.reevaluate)
+        self.reevaluate_button.setToolTip(
+            "Aplica o modelo atual e o corte das opções a esta análise. "
+            "Marcações feitas por você não mudam."
+        )
+        row(layout, self.refresh_button, QLabel("Mostrar"), self.filter, QLabel("Ordem"),
+            self.order, None, self.train_button, self.reevaluate_button)
+        row(layout, None, self.page_back, self.page_label, self.page_next)
         self.timeline = Timeline()
-        self.timeline.selected.connect(self.jump)
+        self.timeline.selected.connect(self.timeline_jump)
         self.period = QLabel()
         layout.addWidget(self.period)
         layout.addWidget(self.timeline)
@@ -381,6 +461,7 @@ class Window(QMainWindow):
                 "Quadro",
                 "Posição",
                 "Revisão",
+                "Prob. modelo",
                 "Arquivo",
             ]
         )
@@ -446,6 +527,10 @@ class Window(QMainWindow):
         for action in self.review_buttons:
             action.setEnabled(not busy)
         self.export_button.setEnabled(not busy and bool(self.folder))
+        self.train_button.setEnabled(not busy)
+        self.reevaluate_button.setEnabled(not busy and bool(self.folder))
+        self.filter.setEnabled(not busy or self.analyzing)
+        self.order.setEnabled(not busy)
         self.open_job.setEnabled(not busy)
         self.start.setEnabled(not busy and self.period_coverage()[0] > 0)
         self.pause.setEnabled(busy and self.analyzing)
@@ -687,12 +772,58 @@ class Window(QMainWindow):
         self.canvas.roi = (0, 0, 1, 1)
         self.canvas.update()
 
-    def less_false_alarms(self):
-        for name, value in LESS_FALSE_ALERTS.items():
-            self.options[name].setValue(value)
-        self.status.setText(
-            "Preset aplicado. Inicie uma nova análise curta para avaliar os alertas; "
-            "a análise salva mantém os parâmetros originais."
+    def apply_preset(self, name):
+        if name not in PRESETS or not hasattr(self, "options"):
+            return
+        self.applying = True
+        try:
+            for key, value in PRESETS[name].items():
+                widget = self.options[key]
+                if isinstance(widget, QCheckBox):
+                    widget.setChecked(value)
+                else:
+                    widget.setValue(int(value))
+        finally:
+            self.applying = False
+        if hasattr(self, "status"):
+            self.status.setText(
+                f"Perfil {name} aplicado. Vale para novas análises; "
+                "análises salvas mantêm os parâmetros originais."
+            )
+
+    def custom_preset(self, *args):
+        if getattr(self, "applying", False) or not hasattr(self, "options"):
+            return
+        self.preset.blockSignals(True)
+        self.preset.setCurrentText(self.matching_preset())
+        self.preset.blockSignals(False)
+
+    def matching_preset(self):
+        for name, values in PRESETS.items():
+            if all(
+                (w.isChecked() if isinstance(w, QCheckBox) else w.value()) == v
+                for key, v in values.items()
+                for w in [self.options[key]]
+            ):
+                return name
+        return CUSTOM
+
+    def model(self):
+        return learning.Model.load(self.root / learning.MODEL)
+
+    def model_status(self):
+        model = self.model()
+        if model is None:
+            self.model_info.setText(
+                "Sem modelo. Revise ocorrências com V e F e use Treinar modelo na "
+                "aba Ocorrências: o programa aprende o que você considera falso."
+            )
+            return
+        d = model.data
+        self.model_info.setText(
+            f"Modelo de {d['treinado'].replace('T', ' ')} • {d['confirmadas']} "
+            f"confirmadas, {d['falsas']} falsas • corte sugerido {d['corte_sugerido']}%. "
+            "Novas análises calculam a probabilidade de cada ocorrência."
         )
 
     def seek_changed(self):
@@ -752,6 +883,7 @@ class Window(QMainWindow):
                 cfg,
                 self.begin.dateTime().toPython(),
                 self.end.dateTime().toPython(),
+                self.model(),
             )
         except Exception as exc:
             self.error(str(exc))
@@ -764,7 +896,9 @@ class Window(QMainWindow):
     def resume_session(self):
         folder = self.folder
         self.launch(
-            lambda w: session.run(folder, w.check, w.update),
+            lambda w: session.run(
+                folder, w.check, w.update, lambda: not w.ready.is_set()
+            ),
             lambda _: self.tabs.setCurrentIndex(1),
             "Preparando análise…",
             True,
@@ -785,11 +919,14 @@ class Window(QMainWindow):
             self.end.setDateTime(QDateTime(end))
             self.mode.setCurrentText(cfg.mode)
             self.canvas.roi = cfg.roi
+            self.applying = True
             for key, widget in self.options.items():
                 if isinstance(widget, QCheckBox):
                     widget.setChecked(getattr(cfg, key))
                 else:
                     widget.setValue(int(getattr(cfg, key)))
+            self.applying = False
+            self.custom_preset()
             self.folder = folder
             self.review_offset = 0
             self.refresh()
@@ -814,29 +951,45 @@ class Window(QMainWindow):
         self.review_offset = max(0, self.review_offset + direction * self.review_page_size)
         self.refresh(live=bool(self.worker and self.analyzing))
 
-    def refresh(self, live=False):
+    def restart_review(self, *args):
+        if self.folder:
+            self.review_offset = 0
+            self.refresh_review()
+
+    def refresh(self, live=False, select=0):
+        where, params = FILTERS[self.filter.currentText()]
+        order = "id DESC" if live else ORDERS[self.order.currentText()]
         db = session.connect(self.folder)
         try:
             if live:
                 db.execute("PRAGMA busy_timeout=50")
             _, _, begin, end = session.info(db)
-            total = db.execute("SELECT count(*) FROM events").fetchone()[0]
+            everything = db.execute("SELECT count(*) FROM events").fetchone()[0]
+            filtered = db.execute(
+                "SELECT count(*) FROM events WHERE status=?", (learning.FILTERED,)
+            ).fetchone()[0]
+            # A lista completa (só id e horário) alimenta a linha do tempo da
+            # análise inteira; os detalhes são lidos só para a página visível.
+            ordered_ids = db.execute(
+                f"SELECT id,stamp FROM events WHERE {where} ORDER BY {order}", params
+            ).fetchall()
+            total = len(ordered_ids)
             self.review_offset = min(
                 self.review_offset,
                 ((total - 1) // self.review_page_size) * self.review_page_size
                 if total else 0,
             )
             # Keep trajectories on disk until a row is selected.
-            self.events = db.execute("""SELECT id,stamp,json_extract(data,'$.categoria'),
-              json_extract(data,'$.suspeita'),json_extract(data,'$.frame'),
-              json_extract(data,'$.x'),json_extract(data,'$.y'),status,
-              json_extract(data,'$.arquivo') FROM events """ + (
-                "ORDER BY id DESC" if live else "ORDER BY stamp,id"
-              ) + " LIMIT ? OFFSET ?", (self.review_page_size, self.review_offset)).fetchall()
+            self.events = db.execute(
+                f"""SELECT id,stamp,json_extract(data,'$.categoria'),
+                json_extract(data,'$.suspeita'),json_extract(data,'$.frame'),
+                json_extract(data,'$.x'),json_extract(data,'$.y'),status,
+                json_extract(data,'$.arquivo'),{PROBABILITY} FROM events
+                WHERE {where} ORDER BY {order} LIMIT ? OFFSET ?""",
+                (*params, self.review_page_size, self.review_offset),
+            ).fetchall()
             if not live:
-                pending = db.execute("SELECT count(*) FROM files WHERE done=0").fetchone()[0]
-                media = db.execute("SELECT count(*) FROM events WHERE media=0").fetchone()[0]
-                self.pending = bool(pending or media)
+                self.pending = session.pending(db)
                 self.resume.setEnabled(self.pending)
         except session.sqlite3.OperationalError:
             if not live:
@@ -850,7 +1003,8 @@ class Window(QMainWindow):
             + (
                 "Mais recentes primeiro. Atualize para ver novos registros. "
                 "Revisão disponível após a análise."
-                if live else "Clique na linha do tempo para revisar esta página"
+                if live
+                else "Linha do tempo da análise inteira: clique para abrir a ocorrência mais próxima"
             )
         )
         first = self.review_offset + 1 if self.events else 0
@@ -858,21 +1012,35 @@ class Window(QMainWindow):
         self.page_label.setText(f"Mostrando {first}–{last} de {total}")
         self.page_back.setEnabled(self.review_offset > 0)
         self.page_next.setEnabled(last < total)
+        span = (end - begin).total_seconds() or 1
         self.timeline.points = [
-            (datetime.fromisoformat(e[1]) - begin) / (end - begin) for e in self.events
+            (datetime.fromisoformat(stamp) - begin).total_seconds() / span
+            for _, stamp in ordered_ids
         ]
+        self.timeline.page = (self.review_offset, last)
         self.timeline.update()
-        self.count.setText(f"{total} ocorrências")
+        self.count.setText(
+            f"{everything} ocorrências" + (f" • {filtered} filtradas" if filtered else "")
+        )
         self.listing.blockSignals(True)
         self.listing.setRowCount(0)
         self.listing.setRowCount(len(self.events))
-        for n, (_, stamp, label, score, i, x, y, status, path) in enumerate(
+        for n, (_, stamp, label, score, i, x, y, status, path, chance) in enumerate(
             self.events
         ):
             fill(
                 self.listing,
                 n,
-                [stamp, label, f"{score}/100", i, f"{x}, {y}", status, Path(path).name],
+                [
+                    stamp,
+                    label,
+                    f"{score}/100",
+                    i,
+                    f"{x}, {y}",
+                    status,
+                    "—" if chance is None else f"{chance}%",
+                    Path(path).name,
+                ],
             )
         self.listing.blockSignals(False)
         self.review_serial += 1
@@ -883,11 +1051,52 @@ class Window(QMainWindow):
         self.zoom.clear()
         self.detail.setText("Sem ocorrências para revisar.")
         if self.events:
-            self.jump(0)
+            self.jump(min(select, len(self.events) - 1))
 
     def jump(self, index):
         self.listing.selectRow(index)
         self.listing.scrollToItem(self.listing.item(index, 0))
+
+    def timeline_jump(self, index):
+        """Abre a página que contém a ocorrência clicada na linha do tempo."""
+        offset = index // self.review_page_size * self.review_page_size
+        if offset != self.review_offset:
+            self.review_offset = offset
+            self.refresh(live=bool(self.worker and self.analyzing), select=index - offset)
+        else:
+            self.jump(index - offset)
+
+    def train(self):
+        root = self.root
+
+        def done(model):
+            self.model_status()
+            self.options["model_cutoff"].setValue(model.data["corte_sugerido"])
+            self.progress(1, "Modelo treinado • corte sugerido aplicado às próximas análises")
+            QMessageBox.information(self, "Modelo treinado", learning.describe(model))
+
+        self.launch(lambda w: learning.train(root), done, "Treinando com as revisões…",
+                    cancellable=False)
+
+    def reevaluate(self):
+        model = self.model()
+        if not self.folder:
+            return
+        if model is None:
+            self.error("Treine um modelo antes: revise ocorrências com V e F e clique em Treinar modelo.")
+            return
+        folder, cutoff = self.folder, self.options["model_cutoff"].value()
+
+        def done(changed):
+            self.refresh()
+            self.progress(
+                1,
+                f"Reavaliado com corte {cutoff}% • {changed} ocorrência(s) mudaram "
+                "entre Pendente e Filtrada",
+            )
+
+        self.launch(lambda w: session.reevaluate(folder, model, cutoff), done,
+                    "Reavaliando ocorrências…", cancellable=False)
 
     def show_event(self, *args):
         row_id = self.listing.currentRow()
@@ -931,10 +1140,15 @@ class Window(QMainWindow):
             else:
                 self.trace.empty_text = "Vídeo original não encontrado."
         self.trace.update()
+        extra = ""
+        if "retidao" in e:
+            extra += f" • coerência {e['retidao']:.0%} • contraste {e['contraste']}"
+        if "probabilidade" in e:
+            extra += f" • probabilidade pelo modelo {e['probabilidade']}%"
         self.detail.setText(
             f"{e['velocidade']} px/s • {e['area_media']} px² • "
-            f"{len(e['trajetoria'])} observações • Hipótese sem identificação de espécie. "
-            + e.get("erro", "")
+            f"{len(e['trajetoria'])} observações{extra} • "
+            "Hipótese sem identificação de espécie. " + e.get("erro", "")
         )
 
     def show_review_frame(self, token, image):
