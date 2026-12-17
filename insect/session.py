@@ -341,7 +341,9 @@ def _context():
         # Sem console: no executável portátil o python.exe roda sem janela e
         # os processos filhos abririam uma janela preta cada.
         quiet = Path(sys.executable).with_name("pythonw.exe")
-        if quiet.exists():
+        # O pythonw.exe de um venv não inicializa corretamente os filhos do
+        # multiprocessing. O _pth identifica o runtime embutido do portátil.
+        if quiet.exists() and quiet.with_name("python312._pth").exists():
             ctx.set_executable(str(quiet))
     return ctx
 

@@ -7,3 +7,4 @@ wheels/
 .build/
 .runtime/
 InsectDetector.exe
+InsectDetector-*.exe
