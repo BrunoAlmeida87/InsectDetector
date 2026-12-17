@@ -297,5 +297,95 @@ class Interface(Base):
             win.close()
 
 
+    def test_score_filter_batch_marking_and_arrows(self):
+        from unittest import mock
+
+        from PySide6.QtCore import Qt
+        from PySide6.QtTest import QTest
+        from PySide6.QtWidgets import QMessageBox
+
+        from insect.ui import Window
+
+        app = QApplication.instance() or QApplication([])
+        win = Window(self.root)
+        try:
+            folder = self.root / "lote"
+            session.create(
+                folder,
+                [video.Video(str(self.root / "x.mp4"), "2026-01-01T00:00:00", "Nome", 600, 15, 64, 48)],
+                Settings(gpu=False),
+                datetime(2026, 1, 1),
+                datetime(2026, 1, 1, 0, 10),
+            )
+            db = session.connect(folder)
+            with db:
+                for k in range(300):
+                    e = dict(horario=f"2026-01-01 00:{k // 60:02d}:{k % 60:02d}.000",
+                             categoria="c", arquivo="x.mp4", frame=k, x=1, y=1,
+                             suspeita=k % 101, trajetoria=[[k, 1, 1]], segundos=k,
+                             velocidade=1, area_media=1)
+                    db.execute("INSERT INTO events(stamp,data,status) VALUES(?,?,?)",
+                               (e["horario"], json.dumps(e), "Pendente"))
+            db.close()
+            win.folder = folder
+            win.refresh()
+            self.assertIn("de 300", win.page_label.text())
+
+            # Faixa de pontuação 90–100: 11 + 11 + 8 (o terceiro ciclo vai só até 97)
+            win.score_low.setValue(90)
+            self.assertIn("de 30", win.page_label.text())
+            self.assertTrue(all(int(r[3]) >= 90 for r in win.events))
+
+            # Setas passam de uma ocorrência para outra
+            win.tabs.setCurrentIndex(1)
+            win.show()
+            win.activateWindow()
+            QTest.qWaitForWindowActive(win)
+            win.listing.setFocus()
+            win.jump(0)
+            QTest.keyClick(win.listing, Qt.Key_Right)
+            QTest.keyClick(win.listing, Qt.Key_Right)
+            self.assertEqual(win.listing.currentRow(), 2)
+            QTest.keyClick(win.listing, Qt.Key_Left)
+            self.assertEqual(win.listing.currentRow(), 1)
+            self.assertEqual(win.current["frame"], win.events[1][4])
+
+            # Várias selecionadas + F marcam todas de uma vez
+            win.listing.selectAll()
+            with mock.patch.object(QMessageBox, "question", return_value=QMessageBox.Yes):
+                win.review("Descartada", advance=True)
+            db = session.connect(folder)
+            self.assertEqual(
+                db.execute("SELECT count(*) FROM events WHERE status='Descartada'").fetchone()[0],
+                30,
+            )
+            db.close()
+
+            # Lista inteira do filtro, atravessando páginas
+            win.score_low.setValue(0)
+            win.score_high.setValue(30)
+            win.filter.setCurrentText("Todas")
+            with mock.patch.object(Window, "choose_mark", return_value="Descartada") as ask:
+                win.mark_all()
+            self.assertEqual(ask.call_args.args[0], 93)
+            win.score_high.setValue(100)
+            win.filter.setCurrentText("Falsos positivos")
+            self.assertIn("de 123", win.page_label.text())
+            # Paginação pelas setas: da última da página 1 vai para a página 2
+            win.filter.setCurrentText("Todas")
+            win.jump(len(win.events) - 1)
+            QTest.keyClick(win.listing, Qt.Key_Right)
+            self.assertEqual(win.review_offset, win.review_page_size)
+            self.assertEqual(win.listing.currentRow(), 0)
+            QTest.keyClick(win.listing, Qt.Key_Left)
+            self.assertEqual(win.review_offset, 0)
+            self.assertEqual(win.listing.currentRow(), win.review_page_size - 1)
+            # Ocorrências marcadas uma a uma continuam avançando
+            win.jump(0)
+            win.review("Confirmada", advance=True)
+            self.assertEqual(win.listing.currentRow(), 1)
+        finally:
+            win.close()
+
 if __name__ == "__main__":
     unittest.main()
