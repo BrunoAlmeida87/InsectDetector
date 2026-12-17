@@ -1,7 +1,6 @@
 import json
 import os
 import sqlite3
-import time
 import unittest
 from dataclasses import asdict
 from datetime import datetime
@@ -250,7 +249,7 @@ class Interface(Base):
     def test_presets_filters_and_timeline(self):
         from insect.ui import CUSTOM, Window
 
-        app = QApplication.instance() or QApplication([])
+        QApplication.instance() or QApplication([])
         win = Window(self.root)
         try:
             self.assertEqual(win.preset.currentText(), next(iter(PRESETS)))

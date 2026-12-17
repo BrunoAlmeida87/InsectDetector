@@ -86,7 +86,9 @@ def collect(root):
     rows, labels, origin = [], [], []
     for folder in sessions(root):
         try:
-            db = sqlite3.connect(f"file:{folder / 'sessao.db'}?mode=ro", uri=True)
+            # Conexão comum (só faz leitura): URIs com caminhos do Windows e o
+            # modo somente leitura com WAL falham em alguns casos.
+            db = sqlite3.connect(folder / "sessao.db", timeout=15)
         except sqlite3.Error:
             continue
         try:

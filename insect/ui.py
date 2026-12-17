@@ -37,7 +37,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import learning, report, session
-from .detection import DEFAULT_PRESET, MODES, PRESETS, Settings
+from .detection import MODES, PRESETS, Settings
 from .video import gaps, ordered, paths, preview, probe
 from .widgets import STYLE, Canvas, Timeline
 from .worker import Worker
@@ -402,7 +402,8 @@ class Window(QMainWindow):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setWidget(options)
-        scroll.setFixedWidth(334)
+        scroll.setFixedWidth(400)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         layout.addWidget(scroll)
 
     def build_review(self):
