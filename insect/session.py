@@ -423,16 +423,23 @@ def run(folder, check=lambda: None, update=lambda fraction, message: None, pause
                 )
                 finished += spans[n - 1]
         lookup = {v.path: v for v in videos}
-        queue = db.execute(
-            "SELECT id,data FROM events WHERE media=0 AND status!=? ORDER BY id",
-            (learning.FILTERED,),
-        ).fetchall()
-        for step, (key, payload) in enumerate(queue):
+        # Só os ids ficam em memória; cada trajetória é lida na sua vez.
+        queue = [
+            key
+            for (key,) in db.execute(
+                "SELECT id FROM events WHERE media=0 AND status!=? ORDER BY id",
+                (learning.FILTERED,),
+            )
+        ]
+        for step, key in enumerate(queue):
             check()
             update(
                 0.85 + 0.15 * step / len(queue),
                 f"Gerando evidências {step + 1}/{len(queue)}",
             )
+            (payload,) = db.execute(
+                "SELECT data FROM events WHERE id=?", (key,)
+            ).fetchone()
             event = json.loads(payload)
             try:
                 event.update(evidence(folder, key, event, lookup, check))

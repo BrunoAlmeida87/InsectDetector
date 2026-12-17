@@ -19,7 +19,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -72,6 +74,7 @@ func runtime(archive *zip.ReadCloser, data string) (string, error) {
 	dir := filepath.Join(base, id)
 	ready := filepath.Join(dir, ".completo")
 	if _, err := os.Stat(ready); err == nil {
+		cleanup(base, id)
 		return dir, nil
 	}
 	tmp, err := os.MkdirTemp(base, id+".parcial-")
@@ -97,14 +100,39 @@ func runtime(archive *zip.ReadCloser, data string) (string, error) {
 			}
 		}
 	}
-	// Remove other versions and leftovers; folders still in use stay.
+	cleanup(base, id)
+	return dir, nil
+}
+
+// cleanup removes other versions without touching one that is still running.
+// Windows refuses to rename a folder while any file inside it is open, and a
+// running python.exe keeps its own executable and DLLs open. So each folder is
+// first renamed to a tombstone: if the rename fails the folder is in use and
+// stays; if it succeeds nobody can be using it and it is safe to delete.
+// Partial extractions are only removed when old, so a concurrent launch that
+// is still extracting is left alone.
+func cleanup(base, id string) {
 	entries, _ := os.ReadDir(base)
 	for _, entry := range entries {
-		if entry.Name() != id {
-			os.RemoveAll(filepath.Join(base, entry.Name()))
+		name := entry.Name()
+		path := filepath.Join(base, name)
+		switch {
+		case name == id:
+			continue
+		case strings.HasPrefix(name, "remover-"):
+			os.RemoveAll(path)
+			continue
+		case strings.Contains(name, ".parcial-"):
+			info, err := entry.Info()
+			if err != nil || time.Since(info.ModTime()) < time.Hour {
+				continue
+			}
+		}
+		tomb := filepath.Join(base, "remover-"+name)
+		if os.Rename(path, tomb) == nil {
+			os.RemoveAll(tomb)
 		}
 	}
-	return dir, nil
 }
 
 func run(test bool) error {
