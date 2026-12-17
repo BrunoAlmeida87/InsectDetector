@@ -1,51 +1,229 @@
 """Detecção em pixels nativos. Categorias descrevem movimento, não espécie."""
 
-from dataclasses import dataclass
-from math import hypot
+from dataclasses import dataclass, fields
+from math import hypot, log
 
 import cv2 as cv
 import numpy as np
 
 MODES = ("Rápido", "Completo", "Alta sensibilidade")
+VERSION = 2
+# Tamanho em pixels de cada bloco do mapa de ruído e de cada célula do mapa de
+# atividade. Ambos ficam em baixa resolução para custar pouco e não "aprender"
+# o próprio inseto, que ocupa só alguns pixels.
+BLOCK = 8
+CELL = 16
+# Uma trajetória sobrevive a falhas de detecção de até meio segundo, para que
+# o mesmo inseto não vire várias ocorrências.
+GAP = 0.5
+# Observações por janela ao medir a coerência do movimento.
+WINDOW = 8
+# Quadros iniciais em que o mapa de ruído se calibra sem abrir trajetórias.
+WARMUP = 3
+# Observações seguidas sem sair do lugar que encerram uma trajetória.
+STALL = 15
+# Fração máxima de observações sem movimento numa trajetória válida.
+HOLD = 0.7
+# Fração de quadros recentes com candidatos a partir da qual uma célula é
+# considerada ruidosa (pixel quente, folha, reflexo) e não abre trajetórias.
+BUSY = 0.3
+# Fração mínima dos quadros da trajetória em que o alvo foi visto.
+HIT = 0.4
+
+# Valores padrão da primeira versão, usados no comparativo e para completar
+# sessões antigas: uma análise salva retoma exatamente com o comportamento
+# com que foi criada.
+OLD_DEFAULTS = dict(
+    mode=MODES[1], sensitivity=65, minimum=1, maximum=400, contrast=10,
+    speed=650, persistence=4, noise=6, ignore_clock=False, ignore_edges=False,
+)
+LEGACY = dict(version=1, adaptive=False, clutter=False, displacement=0, coherence=0)
+
+# Perfis completos: aplicar um perfil redefine todos os limiares ajustáveis.
+# Calibrados com tests/benchmark.py (três cenas noturnas sintéticas); confirme
+# sempre com trechos reais revisados.
+PRESETS = {
+    "Equilibrado (recomendado)": dict(
+        sensitivity=70, minimum=2, maximum=400, contrast=8, speed=600,
+        persistence=5, noise=8, displacement=6, coherence=25,
+        adaptive=True, clutter=True,
+    ),
+    "Menos falsos alertas": dict(
+        sensitivity=62, minimum=2, maximum=300, contrast=12, speed=450,
+        persistence=6, noise=10, displacement=10, coherence=30,
+        adaptive=True, clutter=True,
+    ),
+    "Alvos fracos (mais alertas)": dict(
+        sensitivity=80, minimum=2, maximum=500, contrast=7, speed=800,
+        persistence=5, noise=5, displacement=5, coherence=25,
+        adaptive=True, clutter=True,
+    ),
+}
+DEFAULT_PRESET = next(iter(PRESETS))
 
 
 @dataclass
 class Settings:
+    """Parâmetros de uma análise. Os padrões são os do perfil Equilibrado."""
+
     mode: str = MODES[1]
-    sensitivity: int = 65
-    minimum: int = 1
+    sensitivity: int = 70
+    minimum: int = 2
     maximum: int = 400
-    contrast: int = 10
-    speed: float = 650
-    persistence: int = 4
-    noise: int = 6
+    contrast: int = 8
+    speed: float = 600
+    persistence: int = 5
+    noise: int = 8
     roi: tuple = (0, 0, 1, 1)
     flow: bool = True
     background: bool = True
     difference: bool = True
-    ignore_clock: bool = False
-    ignore_edges: bool = False
+    ignore_clock: bool = True
+    ignore_edges: bool = True
     gpu: bool = True
+    # Filtros de falsos alertas (versão 2).
+    adaptive: bool = True
+    clutter: bool = True
+    displacement: int = 6
+    coherence: int = 25
+    # Processamento e triagem; não alteram a detecção em si.
+    workers: int = 0
+    model_cutoff: int = 0
+    version: int = VERSION
 
     @property
     def stride(self):
         return 3 if self.mode == MODES[0] else 1
+
+    @classmethod
+    def load(cls, data):
+        """Lê parâmetros salvos. Chaves ausentes vêm de sessões da versão 1."""
+        known = {f.name for f in fields(cls)}
+        values = {**LEGACY, **{k: v for k, v in data.items() if k in known}}
+        values["roi"] = tuple(values.get("roi", (0, 0, 1, 1)))
+        return cls(**values)
+
+    @classmethod
+    def legacy(cls, **changes):
+        return cls(**{**OLD_DEFAULTS, **LEGACY, **changes})
 
 
 def distance(a, b):
     return hypot(a[0] - b[0], a[1] - b[1])
 
 
+def regular(track):
+    """Rejeita trajetórias feitas de um salto grande entre pontos quase parados.
+
+    É o padrão de pixels quentes e cintilação ligados por engano. Um inseto
+    distribui o percurso por vários passos; uma única associação errada numa
+    trajetória longa não basta para descartá-la.
+    """
+    steps = [distance(a, b) for a, b in zip(track, track[1:])]
+    return max(steps) <= 0.5 * sum(steps)
+
+
+def stalled(track):
+    """Trajetória parada há STALL observações: pixel quente ou ruído estático.
+
+    É encerrada; como a célula já ficou ruidosa, o ponto parado não reabre
+    outra trajetória. Um inseto que pousa volta a ser seguido ao decolar.
+    """
+    if len(track) < STALL:
+        return False
+    last = track[-1]
+    return all(distance(p, last) < 1.5 for p in track[-STALL:])
+
+
+def hops(track, moving):
+    """Parada quase o tempo todo e só saltos grandes entre posições fixas.
+
+    É o padrão do ruído estático da compressão e de pixels quentes. Um
+    rastejante lento também fica parado entre um pixel e outro, mas avança em
+    passos curtos.
+    """
+    if len(moving) >= (1 - HOLD) * len(track):
+        return False
+    steps = sorted(distance(a, b) for a, b in zip(moving, moving[1:]))
+    return steps[len(steps) // 2] > 4
+
+
+def residual(track):
+    """Mediana do erro de previsão, em pixels, a partir do terceiro ponto."""
+    values = sorted(p[6] for p in track[2:] if len(p) > 6)
+    return round(values[len(values) // 2], 2) if values else 0.0
+
+
+def coherence(track):
+    """Média, em janelas curtas, do deslocamento líquido sobre o percurso.
+
+    Vale perto de 1 para voos e caminhadas, inclusive curvos ou em zigue-zague
+    largo, e fica baixa para o tremor de granulado, compressão e folhas.
+    """
+    n = min(len(track), WINDOW)
+    values = []
+    for s in range(0, len(track) - n + 1, max(1, n // 2)):
+        part = track[s : s + n]
+        path = sum(distance(a, b) for a, b in zip(part, part[1:]))
+        values.append(distance(part[0], part[-1]) / path if path > 1e-6 else 0)
+    return sum(values) / len(values)
+
+
 class Detector:
     def __init__(self, cfg):
         self.cfg = cfg
         self.previous = None
+        self.bg = None
+        # Energia da diferença entre quadros por bloco: mede quanto cada região
+        # oscila sozinha (granulado, folhas, água, compressão).
+        self.noise = None
+        # Fração recente de quadros com candidatos em cada célula.
+        self.activity = None
+        self.unstable = 0
+        self.seen = 0
+        self.typical = 0.0
         self.tracks = []
         self.overloads = 0
+        self.full_shape = (0, 0)
+        self.offset = (0, 0)
+
+    @property
+    def high(self):
+        return self.cfg.mode == MODES[2]
+
+    @property
+    def modern(self):
+        return self.cfg.version >= 2
+
+    def thresholds(self, base, diff):
+        """Limiar por pixel: o maior entre o piso configurado e o ruído local."""
+        if not self.cfg.adaptive:
+            return base, base * 1.4
+        h, w = diff.shape
+        d = diff.astype(np.float32)
+        energy = cv.resize(
+            cv.multiply(d, d),
+            (max(1, w // BLOCK), max(1, h // BLOCK)),
+            interpolation=cv.INTER_AREA,
+        )
+        if self.noise is None or self.noise.shape != energy.shape:
+            self.noise = energy.copy()
+        # Usa a medição anterior: o inseto atual não eleva o próprio limiar.
+        level = cv.dilate(np.sqrt(self.noise), np.ones((3, 3), np.uint8))
+        gain = 2.0 if self.high else 2.6
+        limit = cv.resize(level * gain, (w, h), interpolation=cv.INTER_NEAREST)
+        np.maximum(limit, base, out=limit)
+        # Sobe rápido quando a região começa a oscilar e desce devagar, para
+        # não liberar alertas entre duas rajadas de vento.
+        rise = 0.5 if self.seen < WARMUP else 0.15
+        rate = np.where(energy > self.noise, rise, 0.01).astype(np.float32)
+        self.noise += rate * (energy - self.noise)
+        low = np.minimum(np.ceil(limit), 255).astype(np.uint8)
+        high = np.minimum(np.ceil(limit * 1.4), 255).astype(np.uint8)
+        return low, high
 
     def regions(self, gray):
         c = self.cfg
-        high = c.mode == MODES[2]
         delta = cv.mean(gray)[0] - cv.mean(self.previous)[0]
         # Equalize frame-wide brightness shifts before comparing with history.
         before = cv.add(self.previous, round(delta))
@@ -54,20 +232,26 @@ class Detector:
             np.clip(self.bg, 0, 255, out=self.bg)
         diff = cv.absdiff(gray, before)
         back = cv.absdiff(gray, cv.convertScaleAbs(self.bg))
-        cv.accumulateWeighted(gray, self.bg, 0.012 if high else 0.035)
-        threshold = max(c.noise, (101 - c.sensitivity) * (0.19 if high else 0.42))
+        rate = 0.012 if self.high else 0.035
+        if not self.modern:
+            cv.accumulateWeighted(gray, self.bg, rate)
+        base = max(c.noise, (101 - c.sensitivity) * (0.19 if self.high else 0.42))
+        low, high = self.thresholds(base, diff)
         if c.background and c.difference:
             # Suppress disappearing edges while retaining slow foreground motion.
             mask = cv.bitwise_and(
-                cv.compare(back, threshold, cv.CMP_GE),
+                cv.compare(back, low, cv.CMP_GE),
                 cv.bitwise_or(
-                    cv.compare(diff, threshold, cv.CMP_GE),
-                    cv.compare(back, threshold * 1.4, cv.CMP_GE),
+                    cv.compare(diff, low, cv.CMP_GE),
+                    cv.compare(back, high, cv.CMP_GE),
                 ),
             )
         else:
-            mask = cv.compare(back if c.background else diff, threshold, cv.CMP_GE)
+            mask = cv.compare(back if c.background else diff, low, cv.CMP_GE)
+        if self.modern:
+            self.update_background(gray, mask, rate)
         if not cv.countNonZero(mask):
+            self.unstable = 0
             return []
         contrast = cv.absdiff(gray, cv.blur(gray, (9, 9)))
         mask &= cv.compare(contrast, c.contrast, cv.CMP_GE)
@@ -86,11 +270,18 @@ class Detector:
                 mask[max(0, full_h - margin_y - top) :, :] = 0
         if cv.countNonZero(mask) > max(2000, gray.size * 0.12):
             self.overloads += 1
+            self.unstable += 1
+            if self.modern and self.unstable > 30:
+                # Troca de modo dia/noite ou movimento da câmera: recomeça o
+                # fundo em vez de esperar dezenas de quadros perdidos.
+                self.bg = gray.astype(np.float32)
+                self.unstable = 0
             return []
+        self.unstable = 0
         # The two moving edges of a large object can look like tiny targets.
         # Reject candidates on closed high-contrast contours larger than the limit.
         if cv.countNonZero(mask) >= 20:
-            edges = cv.compare(back, max(12, threshold), cv.CMP_GE)
+            edges = cv.compare(back, max(12, base), cv.CMP_GE)
             contours, _ = cv.findContours(
                 edges, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE
             )
@@ -113,11 +304,26 @@ class Detector:
             candidates.append((*map(float, centers[j]), area, peak))
         return candidates
 
+    def update_background(self, gray, mask, rate):
+        """Atualiza o fundo só onde não há movimento, devagar onde há.
+
+        Assim um inseto lento não é absorvido pelo fundo enquanto anda, e algo
+        que pare (ou um borrão estático da compressão) é incorporado em segundos.
+        """
+        moving = cv.dilate(mask, np.ones((5, 5), np.uint8))
+        if not cv.countNonZero(moving):
+            cv.accumulateWeighted(gray, self.bg, rate)
+            return
+        still = cv.bitwise_not(moving)
+        cv.accumulateWeighted(gray, self.bg, rate, mask=still)
+        cv.accumulateWeighted(gray, self.bg, rate * 0.25, mask=moving)
+
     def predictions(self, gray, t):
+        """Posição prevista de cada trajetória: (fluxo óptico ou linear, linear)."""
         guesses = []
         for tr in self.tracks:
             a, b = tr[-2] if len(tr) > 1 else tr[-1], tr[-1]
-            k = min(2, (t - b[3]) / max(0.001, b[3] - a[3]))
+            k = min(2 if not self.modern else 8, (t - b[3]) / max(0.001, b[3] - a[3]))
             guesses.append((b[0] + k * (b[0] - a[0]), b[1] + k * (b[1] - a[1])))
         if (
             guesses
@@ -129,10 +335,26 @@ class Detector:
             moved, ok, err = cv.calcOpticalFlowPyrLK(
                 self.previous, gray, points, None, winSize=(15, 15), maxLevel=2
             )
+            linear = list(guesses)
             for j, point in enumerate(moved):
                 if ok[j, 0] and err[j, 0] < 18:
                     guesses[j] = tuple(map(float, point))
-        return guesses
+            return list(zip(guesses, linear))
+        return list(zip(guesses, guesses))
+
+    def busy_cells(self, shape, regions):
+        """Células onde quase sempre há candidatos: folhas, reflexos, pixels quentes."""
+        if not self.cfg.clutter:
+            return None
+        rows, cols = -(-shape[0] // CELL), -(-shape[1] // CELL)
+        if self.activity is None or self.activity.shape != (rows, cols):
+            self.activity = np.zeros((rows, cols), np.float32)
+        busy = self.activity > BUSY
+        seen = np.zeros_like(self.activity)
+        for x, y, _, _ in regions:
+            seen[int(y) // CELL, int(x) // CELL] = 1
+        self.activity += 0.01 * (seen - self.activity)
+        return busy
 
     def step(self, gray, i, t):
         h, w = gray.shape
@@ -150,73 +372,178 @@ class Detector:
         regions = self.regions(gray)
         guesses = self.predictions(gray, t)
         self.previous = gray
+        busy = self.busy_cells(gray.shape, regions)
+        # Quadro com candidatos demais (quadro-chave, chuva, granulado forte):
+        # prolonga trajetórias existentes, mas não inicia novas.
+        # Pico súbito de candidatos (quadro-chave, flash, chuva): prolonga as
+        # trajetórias existentes, mas não inicia novas. O nível de referência é
+        # o típico da própria cena, para não bloquear tudo numa noite ruidosa.
+        crowded = False
+        if self.modern:
+            crowded = self.seen < WARMUP or len(regions) > max(
+                40, 4 * self.typical, gray.size // 15000
+            )
+            self.typical += 0.05 * (len(regions) - self.typical)
+            self.seen += 1
         pairs = []
         for j, tr in enumerate(self.tracks):
             last = tr[-1]
-            limit = self.cfg.speed * max(0, t - last[3]) + 0.5
+            elapsed = max(0, t - last[3])
+            limit = self.cfg.speed * elapsed + 0.5
+            # O ponto precisa estar perto da posição prevista, com folga
+            # proporcional à velocidade recente da própria trajetória. Algo
+            # parado não "salta" dezenas de pixels: sem isso, pixels quentes
+            # e granulado distantes formariam trajetórias falsas.
+            tolerance = None
+            if self.modern and len(tr) > 1:
+                interval = max(1e-3, last[3] - tr[-2][3])
+                recent = distance(tr[-1], tr[-2]) / interval
+                # Folga para acelerar ou decolar, limitada a um intervalo: uma
+                # trajetória parada não ganha alcance só por ficar sem detecção.
+                takeoff = 0.25 * self.cfg.speed * min(elapsed, interval)
+                tolerance = 8 + 0.5 * recent * elapsed + takeoff
             for k, pt in enumerate(regions):
                 d = distance(last, pt)
                 if d <= limit:
-                    cost = min(distance(guesses[j], pt), d + 3) + 0.2 * d
-                    pairs.append((cost, j, k))
+                    flow, linear = guesses[j]
+                    miss = distance(flow, pt)
+                    if self.modern:
+                        # O fluxo óptico pode errar em alvos de poucos pixels.
+                        miss = min(miss, distance(linear, pt))
+                    if tolerance is not None and miss > tolerance:
+                        continue
+                    cost = min(miss, d + 3) + 0.2 * d
+                    pairs.append((cost, j, k, miss))
         linked, used = set(), set()
-        for _, j, k in sorted(pairs):
+        for _, j, k, miss in sorted(pairs):
             if j not in linked and k not in used:
                 x, y, area, peak = regions[k]
-                self.tracks[j].append([x, y, i, t, area, peak])
+                point = [x, y, i, t, area, peak]
+                if self.modern:
+                    # Erro da previsão: pequeno para um alvo real, espalhado por
+                    # toda a janela de busca quando a trajetória costura ruído.
+                    point.append(round(miss, 2))
+                self.tracks[j].append(point)
                 linked.add(j)
                 used.add(k)
         active, done = [], []
         for tr in self.tracks:
-            if i - tr[-1][2] > 2 * self.cfg.stride or len(tr) >= 1800:
+            if len(tr) >= 1800 or (
+                t - tr[-1][3] > GAP or stalled(tr)
+                if self.modern
+                else i - tr[-1][2] > 2 * self.cfg.stride
+            ):
                 done.append(tr)
             else:
                 active.append(tr)
         for k, (x, y, area, peak) in enumerate(regions):
-            if k not in used and len(active) < 400:
-                active.append([[x, y, i, t, area, peak]])
+            if k in used or len(active) >= 400 or crowded:
+                continue
+            if busy is not None and busy[int(y) // CELL, int(x) // CELL]:
+                continue
+            active.append([[x, y, i, t, area, peak]])
         self.tracks = active
         return self.events(done)
 
+    def flush(self):
+        """Encerra as trajetórias abertas, por exemplo no fim do arquivo."""
+        done, self.tracks = self.tracks, []
+        return self.events(done)
+
     def events(self, tracks):
+        c = self.cfg
         results = []
         for tr in tracks:
-            if len(tr) < self.cfg.persistence:
+            if len(tr) < c.persistence:
                 continue
             span = max(distance(p, tr[0]) for p in tr)
-            if span < (1 if self.cfg.mode == MODES[2] else 2):
-                continue
             length = sum(distance(a, b) for a, b in zip(tr, tr[1:]))
+            straight = span / max(length, 1e-6)
+            if self.modern:
+                # Pontos repetidos (inseto pousado ou pixel quente aceso) não
+                # contam: a coerência mede só os trechos em que houve movimento.
+                moving = [tr[0]] + [b for a, b in zip(tr, tr[1:]) if distance(a, b) > 0.01]
+                if len(moving) < 3 or hops(tr, moving):
+                    continue
+                straight = coherence(moving)
+                frames = (tr[-1][2] - tr[0][2]) / c.stride + 1
+                if (
+                    span < max(1, c.displacement)
+                    or straight < c.coherence / 100
+                    or len(tr) < HIT * frames
+                    or not regular(moving)
+                ):
+                    continue
+            elif span < (1 if self.high else 2):
+                continue
             speed = length / max(0.001, tr[-1][3] - tr[0][3])
             area = sum(p[4] for p in tr) / len(tr)
-            x, y, i, t, _, peak = max(tr, key=lambda p: p[5])
+            x, y, i, t, _, peak = max(tr, key=lambda p: p[5])[:6]
+            # Velocidade relativa à largura do quadro: 32 px/s é quase parado
+            # em Full HD.
+            flying = 32 if not self.modern else max(32, 0.03 * self.full_shape[1])
             if span < length * 0.08:
                 label = "Possível reflexo ou ruído"
             elif area > 800:
                 label = "Objeto não identificado"
             elif peak < 24 and area <= 6:
                 label = "Possível partícula de poeira"
-            elif speed > 32:
+            elif speed > flying:
                 label = "Possível inseto voador"
             else:
                 label = "Possível inseto rastejante"
-            score = min(
-                100, int(min(40, len(tr) * 4) + min(35, span * 2) + min(25, peak / 4))
-            )
-            ox, oy = self.offset
-            results.append(
-                dict(
-                    frame=i,
-                    segundos=t,
-                    x=round(x + ox),
-                    y=round(y + oy),
-                    area_media=round(area, 2),
-                    velocidade=round(speed, 2),
-                    suspeita=score,
-                    categoria=label,
-                    trajetoria=[
-                        [p[2], round(p[0] + ox, 2), round(p[1] + oy, 2)] for p in tr
-                    ],
+            if self.modern:
+                score = round(
+                    30 * min(1, log(len(tr)) / log(45))
+                    + 25 * min(1, span / 60)
+                    + 25 * min(1, peak / 80)
+                    + 20 * min(1, straight)
                 )
+            else:
+                score = min(
+                    100,
+                    int(min(40, len(tr) * 4) + min(35, span * 2) + min(25, peak / 4)),
+                )
+            ox, oy = self.offset
+            event = dict(
+                frame=i,
+                segundos=t,
+                x=round(x + ox),
+                y=round(y + oy),
+                area_media=round(area, 2),
+                velocidade=round(speed, 2),
+                suspeita=score,
+                categoria=label,
+                trajetoria=[
+                    [p[2], round(p[0] + ox, 2), round(p[1] + oy, 2)] for p in tr
+                ],
             )
+            if self.modern:
+                event.update(
+                    residuo=residual(tr),
+                    retidao=round(straight, 3),
+                    contraste=peak,
+                    duracao=round(tr[-1][3] - tr[0][3], 3),
+                )
+            results.append(event)
         return results
+
+    # Estado completo para retomar a análise exatamente do mesmo ponto.
+    def state(self):
+        extra = dict(
+            unstable=np.array(self.unstable),
+            seen=np.array(self.seen),
+            typical=np.array(self.typical),
+        )
+        if self.noise is not None:
+            extra["noise"] = self.noise
+        if self.activity is not None:
+            extra["activity"] = self.activity
+        return extra
+
+    def restore(self, extra):
+        self.unstable = int(extra.get("unstable", 0))
+        self.seen = int(extra.get("seen", WARMUP))
+        self.typical = float(extra.get("typical", 0.0))
+        self.noise = extra["noise"].copy() if "noise" in extra else None
+        self.activity = extra["activity"].copy() if "activity" in extra else None

@@ -97,7 +97,7 @@ class Sample(unittest.TestCase):
 
     def test_single_pixel_and_roi(self):
         for roi, expected in [((0, 0, 1, 1), 1), ((0.5, 0, 1, 1), 0)]:
-            d = Detector(Settings(mode=MODES[2], roi=roi))
+            d = Detector(Settings(mode=MODES[2], roi=roi, minimum=1))
             for i in range(12):
                 frame = np.zeros((60, 140), np.uint8)
                 frame[10, i + 20] = 25
