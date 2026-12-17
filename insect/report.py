@@ -96,6 +96,11 @@ def export(db, folder):
         "suspeita",
         "categoria",
         "revisao",
+        "probabilidade",
+        "retidao",
+        "contraste",
+        "duracao",
+        "residuo",
         "original",
         "ampliada",
         "clipe",
@@ -107,7 +112,9 @@ def export(db, folder):
         (folder / "eventos.json").open("w", encoding="utf8") as j,
         (folder / "relatorio.html").open("w", encoding="utf8") as h,
     ):
-        writer = csv.DictWriter(f, fieldnames=columns, delimiter=";")
+        writer = csv.DictWriter(
+            f, fieldnames=columns, delimiter=";", extrasaction="ignore"
+        )
         writer.writeheader()
         h.write("""<!doctype html><meta charset=utf-8><title>Insect Detector</title>
         <style>body{background:#101721;color:#dae5ef;font:16px system-ui;margin:5%}
