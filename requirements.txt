@@ -1,0 +1,5 @@
+numpy>=2.0,<2.5
+opencv-python-headless>=4.11,<5
+PySide6-Essentials>=6.8,<7
+psutil>=6,<8
+av>=14,<18

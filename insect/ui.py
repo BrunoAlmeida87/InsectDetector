@@ -1,0 +1,705 @@
+import json
+import logging
+import shutil
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import psutil
+from PySide6.QtCore import QDateTime, QProcess, Qt, QThreadPool, QTimer, QUrl, Signal
+from PySide6.QtGui import QDesktopServices, QImage, QPixmap
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QCheckBox,
+    QComboBox,
+    QDateTimeEdit,
+    QDialog,
+    QDialogButtonBox,
+    QFileDialog,
+    QFormLayout,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QMainWindow,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QScrollArea,
+    QSlider,
+    QSpinBox,
+    QSplitter,
+    QTableWidget,
+    QTableWidgetItem,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from . import report, session
+from .detection import MODES, Settings
+from .video import gaps, ordered, paths, preview, probe
+from .widgets import STYLE, Canvas, Timeline
+from .worker import Worker
+
+
+def button(text, slot):
+    b = QPushButton(text)
+    b.clicked.connect(slot)
+    return b
+
+
+def row(layout, *items):
+    line = QHBoxLayout()
+    for item in items:
+        if item is None:
+            line.addStretch()
+        else:
+            line.addWidget(item)
+    layout.addLayout(line)
+
+
+def table(headers):
+    grid = QTableWidget(0, len(headers))
+    grid.setHorizontalHeaderLabels(headers)
+    grid.setSelectionBehavior(QAbstractItemView.SelectRows)
+    grid.setSelectionMode(QAbstractItemView.SingleSelection)
+    grid.setEditTriggers(QAbstractItemView.NoEditTriggers)
+    grid.verticalHeader().hide()
+    grid.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+    grid.horizontalHeader().setStretchLastSection(True)
+    return grid
+
+
+def fill(grid, n, values):
+    for j, value in enumerate(values):
+        item = QTableWidgetItem(str(value))
+        item.setToolTip(str(value))
+        grid.setItem(n, j, item)
+
+
+def clock():
+    w = QDateTimeEdit(QDateTime.currentDateTime())
+    w.setDisplayFormat("dd/MM/yyyy HH:mm:ss")
+    w.setCalendarPopup(True)
+    return w
+
+
+class Window(QMainWindow):
+    loaded = Signal(int, object)
+
+    def __init__(self, root):
+        super().__init__()
+        self.root = root
+        self.worker = self.folder = None
+        self.pending = False
+        self.videos = []
+        self.events = []
+        self.serial = 0
+        self.pool = QThreadPool(self)
+        self.pool.setMaxThreadCount(1)
+        self.loaded.connect(self.show_frame)
+        self.setWindowTitle("Insect Detector")
+        self.resize(1250, 820)
+        self.setStyleSheet(STYLE)
+        central = QWidget()
+        self.setCentralWidget(central)
+        layout = QVBoxLayout(central)
+        layout.setContentsMargins(18, 12, 18, 14)
+        brand = QLabel("Insect Detector")
+        brand.setObjectName("brand")
+        self.usage = QLabel()
+        self.usage.setObjectName("muted")
+        self.count = QLabel("0 ocorrências")
+        self.open_job = button("Abrir análise", self.open_session)
+        row(layout, brand, None, self.usage, self.count, self.open_job)
+        self.tabs = QTabWidget()
+        layout.addWidget(self.tabs, 1)
+        self.build_sources()
+        self.build_review()
+        self.status = QLabel("Adicione vídeos ou abra uma análise salva.")
+        self.status.setWordWrap(True)
+        self.status.setMinimumWidth(470)
+        self.eta = QLabel()
+        row(layout, self.status, self.eta)
+        self.bar = QProgressBar()
+        self.bar.setRange(0, 1000)
+        self.bar.setTextVisible(False)
+        layout.addWidget(self.bar)
+        self.start = button("Iniciar análise", self.new_session)
+        self.start.setObjectName("primary")
+        self.pause = button("Pausar", self.toggle)
+        self.stop = button("Cancelar", self.cancel)
+        self.resume = button("Retomar análise salva", self.resume_session)
+        row(layout, self.resume, None, self.stop, self.pause, self.start)
+        self.controls()
+        self.gpu = QProcess(self)
+        self.gpu.readyReadStandardOutput.connect(self.gpu_value)
+        self.gpu_text = "—"
+        self.smi = shutil.which("nvidia-smi")
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.stats)
+        self.timer.start(1500)
+        self.stats()
+
+    def build_sources(self):
+        page = QWidget()
+        self.tabs.addTab(page, "Gravações")
+        layout = QHBoxLayout(page)
+        left = QWidget()
+        main = QVBoxLayout(left)
+        row(
+            main,
+            button("+ Pasta", self.add_folder),
+            button("+ Arquivos", self.add_files),
+            button("Corrigir horário", self.correct),
+            button("Limpar lista", self.clear),
+            None,
+        )
+        self.grid = table(
+            ["Arquivo", "Início estimado", "Duração", "Vídeo", "Origem / aviso"]
+        )
+        self.grid.currentCellChanged.connect(self.select_video)
+        self.grid.horizontalHeader().setSectionResizeMode(0, QHeaderView.Interactive)
+        self.grid.setColumnWidth(0, 175)
+        self.begin, self.end = clock(), clock()
+        row(main, QLabel("De"), self.begin, QLabel("até"), self.end, None)
+        split = QSplitter(Qt.Vertical)
+        split.addWidget(self.grid)
+        self.canvas = Canvas()
+        split.addWidget(self.canvas)
+        split.setSizes([180, 340])
+        main.addWidget(split)
+        self.seek = QSlider(Qt.Horizontal)
+        self.seek.setRange(0, 1000)
+        self.seek.sliderReleased.connect(self.select_video)
+        self.seek.actionTriggered.connect(
+            lambda _: QTimer.singleShot(0, self.seek_changed)
+        )
+        self.time_label = QLabel()
+        main.addWidget(self.seek)
+        row(
+            main,
+            self.time_label,
+            None,
+            QLabel("Arraste na imagem para delimitar a área"),
+            button("Área inteira", self.reset_roi),
+        )
+        layout.addWidget(left, 1)
+        options = QWidget()
+        form = QFormLayout(options)
+        form.addRow(QLabel("DETECÇÃO"))
+        self.mode = QComboBox()
+        self.mode.addItems(MODES)
+        self.mode.setCurrentIndex(1)
+        form.addRow("Modo", self.mode)
+        self.options = {}
+        for name, title, lo, hi in [
+            ("sensitivity", "Sensibilidade", 1, 100),
+            ("minimum", "Área mín. (px²)", 1, 100000),
+            ("maximum", "Área máx. (px²)", 1, 1000000),
+            ("contrast", "Contraste mín.", 0, 255),
+            ("speed", "Vel. máx. (px/s)", 1, 5000),
+            ("persistence", "Persistência", 2, 600),
+            ("noise", "Ruído (0–255)", 1, 255),
+        ]:
+            spin = QSpinBox()
+            spin.setRange(lo, hi)
+            spin.setValue(int(getattr(Settings(), name)))
+            form.addRow(title, spin)
+            self.options[name] = spin
+        for name, title in [
+            ("difference", "Diferença de quadros"),
+            ("background", "Subtração de fundo"),
+            ("flow", "Fluxo óptico"),
+            ("gpu", "Tentar decodificar com CUDA"),
+        ]:
+            box = QCheckBox(title)
+            box.setChecked(True)
+            form.addRow(box)
+            self.options[name] = box
+        note = QLabel(
+            "Horários locais estimados. Confira a origem antes de iniciar. "
+            "O modo rápido usa um quadro a cada três e desliga o fluxo óptico."
+        )
+        note.setWordWrap(True)
+        note.setObjectName("muted")
+        form.addRow(note)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(options)
+        scroll.setFixedWidth(334)
+        layout.addWidget(scroll)
+
+    def build_review(self):
+        page = QWidget()
+        self.tabs.addTab(page, "Ocorrências")
+        layout = QVBoxLayout(page)
+        self.timeline = Timeline()
+        self.timeline.selected.connect(self.jump)
+        self.period = QLabel()
+        layout.addWidget(self.period)
+        layout.addWidget(self.timeline)
+        self.listing = table(
+            [
+                "Horário",
+                "Categoria estimada",
+                "Suspeita",
+                "Quadro",
+                "Posição",
+                "Revisão",
+                "Arquivo",
+            ]
+        )
+        self.listing.currentCellChanged.connect(self.show_event)
+        layout.addWidget(self.listing, 1)
+        self.trace = Canvas()
+        self.trace.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.zoom = QLabel()
+        self.zoom.setAlignment(Qt.AlignCenter)
+        pics = QHBoxLayout()
+        pics.addWidget(self.trace, 2)
+        pics.addWidget(self.zoom, 1)
+        layout.addLayout(pics, 2)
+        self.detail = QLabel("Selecione uma ocorrência.")
+        self.detail.setWordWrap(True)
+        layout.addWidget(self.detail)
+        row(
+            layout,
+            button("Confirmar", lambda: self.review("Confirmada")),
+            button("Descartar", lambda: self.review("Descartada")),
+            button("Reabrir", lambda: self.review("Pendente")),
+            button("Ver clipe", self.clip),
+            None,
+            button("Pasta de resultados", self.results),
+            button("Exportar CSV, JSON e HTML", self.export),
+        )
+
+    def stats(self):
+        if self.smi and self.gpu.state() == QProcess.NotRunning:
+            self.gpu.start(
+                self.smi,
+                ["--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"],
+            )
+        self.usage.setText(
+            f"CPU {psutil.cpu_percent():.0f}%    GPU {self.gpu_text}     "
+        )
+        if self.worker and self.folder and self.analyzing:
+            db = session.connect(self.folder)
+            try:
+                db.execute("PRAGMA busy_timeout=10")
+                self.count.setText(
+                    f"{db.execute('SELECT count(*) FROM events').fetchone()[0]} ocorrências"
+                )
+            except session.sqlite3.OperationalError:
+                pass
+            finally:
+                db.close()
+
+    def gpu_value(self):
+        s = bytes(self.gpu.readAllStandardOutput()).decode(errors="ignore").splitlines()
+        if s and s[0].isdigit():
+            self.gpu_text = s[0] + "%"
+
+    def controls(self):
+        busy = self.worker is not None
+        self.tabs.setEnabled(not busy)
+        self.open_job.setEnabled(not busy)
+        self.start.setEnabled(not busy and any(not v.error for v in self.videos))
+        self.pause.setEnabled(busy and self.analyzing)
+        self.stop.setEnabled(busy and self.cancellable)
+        self.resume.setEnabled(not busy and self.pending)
+        self.pause.setText("Pausar")
+
+    def launch(self, task, callback, message, analyzing=False, cancellable=True):
+        self.callback = callback
+        self.worker = Worker(task)
+        self.analyzing = analyzing
+        self.cancellable = cancellable
+        self.worker.progress.connect(self.progress)
+        self.worker.failed.connect(self.error)
+        self.worker.result.connect(self.receive)
+        self.worker.finished.connect(self.finished)
+        self.status.setText(message)
+        self.bar.setValue(0)
+        self.eta.clear()
+        self.started = time.monotonic()
+        self.controls()
+        self.worker.start()
+
+    def receive(self, result):
+        self.callback(result)
+
+    def finished(self):
+        self.worker.deleteLater()
+        self.worker = None
+        self.controls()
+        if self.analyzing:
+            self.refresh()
+
+    def progress(self, fraction, message):
+        self.bar.setValue(round(1000 * fraction))
+        self.status.setText(message)
+        elapsed = time.monotonic() - self.started
+        self.eta.setText(
+            f"{fraction:.1%} • restante ≈ {timedelta(seconds=int(elapsed * (1 - fraction) / fraction))}"
+            if 0 < fraction < 1
+            else ""
+        )
+
+    def toggle(self):
+        if self.worker.ready.is_set():
+            self.worker.ready.clear()
+            self.paused = time.monotonic()
+            self.pause.setText("Continuar")
+            self.status.setText("Em pausa")
+        else:
+            self.started += time.monotonic() - self.paused
+            self.worker.ready.set()
+            self.pause.setText("Pausar")
+
+    def cancel(self):
+        self.worker.cancel()
+        self.pause.setEnabled(False)
+        self.stop.setEnabled(False)
+        self.status.setText("Interrompendo…")
+
+    def error(self, msg):
+        self.status.setText("Erro • " + msg)
+        QMessageBox.warning(self, "Insect Detector", msg)
+
+    def add_folder(self):
+        p = QFileDialog.getExistingDirectory(self, "Pasta de gravações")
+        if p:
+            self.add([p])
+
+    def add_files(self):
+        files, _ = QFileDialog.getOpenFileNames(
+            self, "Gravações", "", "Vídeos (*.mp4 *.mkv *.avi *.mov *.ts)"
+        )
+        if files:
+            self.add(files)
+
+    def add(self, names):
+        known = {v.path for v in self.videos}
+
+        def load(w):
+            result = []
+            for p in paths(names):
+                w.check()
+                if str(p) not in known:
+                    w.update(0, "Lendo " + p.name)
+                    result.append(probe(p))
+            return result
+
+        self.launch(load, self.imported, "Procurando gravações…")
+
+    def imported(self, items):
+        self.videos.extend(items)
+        self.populate()
+        self.progress(
+            1,
+            f"{len(items)} arquivo(s) adicionado(s) • {sum(bool(v.error) for v in items)} inválido(s)",
+        )
+
+    def clear(self):
+        self.videos.clear()
+        self.populate()
+        self.controls()
+
+    def populate(self):
+        self.serial += 1
+        self.canvas.image = QPixmap()
+        self.canvas.update()
+        self.time_label.clear()
+        self.videos = ordered(self.videos)
+        warnings = dict(gaps(self.videos))
+        self.grid.blockSignals(True)
+        self.grid.setRowCount(0)
+        self.grid.setRowCount(len(self.videos))
+        for i, v in enumerate(self.videos):
+            fill(
+                self.grid,
+                i,
+                [
+                    Path(v.path).name,
+                    v.start.replace("T", " "),
+                    f"{v.duration:.2f}s",
+                    f"{v.width}×{v.height} • {v.fps:.2f} fps",
+                    v.error or (v.source + " " + warnings.get(v.path, "")),
+                ],
+            )
+            self.grid.item(i, 0).setToolTip(v.path)
+        self.grid.blockSignals(False)
+        valid = [v for v in self.videos if not v.error]
+        if valid:
+            self.begin.setDateTime(QDateTime(valid[0].date.replace(microsecond=0)))
+            end = max(v.end for v in valid)
+            self.end.setDateTime(
+                QDateTime(
+                    end.replace(microsecond=0)
+                    + timedelta(seconds=int(bool(end.microsecond)))
+                )
+            )
+            self.grid.selectRow(0)
+
+    def correct(self):
+        idx = self.grid.currentRow()
+        if idx < 0 or self.videos[idx].error:
+            return
+        v = self.videos[idx]
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Corrigir início local")
+        layout = QVBoxLayout(dialog)
+        edit = clock()
+        edit.setDateTime(QDateTime(v.date))
+        layout.addWidget(edit)
+        ok = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        ok.accepted.connect(dialog.accept)
+        ok.rejected.connect(dialog.reject)
+        layout.addWidget(ok)
+        if dialog.exec():
+            v.start = edit.dateTime().toPython().isoformat(timespec="milliseconds")
+            v.source = "Manual"
+            self.populate()
+
+    def reset_roi(self):
+        self.canvas.roi = (0, 0, 1, 1)
+        self.canvas.update()
+
+    def seek_changed(self):
+        if not self.seek.isSliderDown():
+            self.select_video()
+
+    def select_video(self, *args):
+        if args:
+            self.seek.setValue(0)
+        self.serial += 1
+        token = self.serial
+        idx = self.grid.currentRow()
+        self.canvas.image = QPixmap()
+        self.canvas.update()
+        if idx < 0 or self.videos[idx].error:
+            return
+        v = self.videos[idx]
+        t = max(0, v.duration - 1 / v.fps) * self.seek.value() / 1000
+        self.time_label.setText(
+            (v.date + timedelta(seconds=t)).strftime("%d/%m/%Y %H:%M:%S")
+        )
+
+        def read():
+            try:
+                image = preview(v, t)
+            except Exception:
+                logging.exception("Prévia indisponível")
+                image = None
+            self.loaded.emit(token, image)
+
+        self.pool.clear()
+        self.pool.start(read)
+
+    def show_frame(self, token, image):
+        if self.serial != token:
+            return
+        if image is None:
+            self.time_label.setText("Prévia indisponível")
+            return
+        h, w = image.shape[:2]
+        self.canvas.image = QPixmap.fromImage(
+            QImage(image.data, w, h, image.strides[0], QImage.Format_BGR888)
+        )
+        self.canvas.update()
+
+    def new_session(self):
+        options = {
+            name: box.isChecked() if isinstance(box, QCheckBox) else box.value()
+            for name, box in self.options.items()
+        }
+        cfg = Settings(mode=self.mode.currentText(), roi=self.canvas.roi, **options)
+        folder = self.root / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        try:
+            session.create(
+                folder,
+                self.videos,
+                cfg,
+                self.begin.dateTime().toPython(),
+                self.end.dateTime().toPython(),
+            )
+        except Exception as exc:
+            self.error(str(exc))
+            return
+        self.folder = folder
+        self.count.setText("0 ocorrências")
+        self.resume_session()
+
+    def resume_session(self):
+        folder = self.folder
+        self.launch(
+            lambda w: session.run(folder, w.check, w.update),
+            lambda _: self.tabs.setCurrentIndex(1),
+            "Preparando análise…",
+            True,
+        )
+
+    def open_session(self):
+        name, _ = QFileDialog.getOpenFileName(
+            self, "Abrir análise", str(self.root), "Análise (sessao.db)"
+        )
+        if not name:
+            return
+        folder = Path(name).parent
+        db = session.connect(folder)
+        try:
+            self.videos, cfg, begin, end = session.info(db)
+            self.populate()
+            self.begin.setDateTime(QDateTime(begin))
+            self.end.setDateTime(QDateTime(end))
+            self.mode.setCurrentText(cfg.mode)
+            self.canvas.roi = cfg.roi
+            for key, widget in self.options.items():
+                if isinstance(widget, QCheckBox):
+                    widget.setChecked(getattr(cfg, key))
+                else:
+                    widget.setValue(int(getattr(cfg, key)))
+            self.folder = folder
+            self.refresh()
+            self.controls()
+            self.tabs.setCurrentIndex(1)
+            self.status.setText("Análise aberta • " + folder.name)
+        except Exception as exc:
+            self.error(str(exc))
+        finally:
+            db.close()
+
+    def refresh(self):
+        db = session.connect(self.folder)
+        try:
+            _, _, begin, end = session.info(db)
+            # Keep trajectories on disk until a row is selected.
+            self.events = db.execute("""SELECT id,stamp,json_extract(data,'$.categoria'),
+              json_extract(data,'$.suspeita'),json_extract(data,'$.frame'),
+              json_extract(data,'$.x'),json_extract(data,'$.y'),status,
+              json_extract(data,'$.arquivo') FROM events ORDER BY stamp,id""").fetchall()
+            pending = db.execute("SELECT count(*) FROM files WHERE done=0").fetchone()[
+                0
+            ]
+            media = db.execute("SELECT count(*) FROM events WHERE media=0").fetchone()[
+                0
+            ]
+            self.pending = bool(pending or media)
+            self.resume.setEnabled(self.pending)
+        finally:
+            db.close()
+        self.period.setText(
+            f"{begin}   →   {end}     •     Clique na linha do tempo para revisar"
+        )
+        self.timeline.points = [
+            (datetime.fromisoformat(e[1]) - begin) / (end - begin) for e in self.events
+        ]
+        self.timeline.update()
+        self.count.setText(f"{len(self.events)} ocorrências")
+        self.listing.blockSignals(True)
+        self.listing.setRowCount(0)
+        self.listing.setRowCount(len(self.events))
+        for n, (_, stamp, label, score, i, x, y, status, path) in enumerate(
+            self.events
+        ):
+            fill(
+                self.listing,
+                n,
+                [stamp, label, f"{score}/100", i, f"{x}, {y}", status, Path(path).name],
+            )
+        self.listing.blockSignals(False)
+        self.trace.image = QPixmap()
+        self.trace.track = []
+        self.trace.update()
+        self.zoom.clear()
+        self.detail.setText("Sem ocorrências para revisar.")
+        if self.events:
+            self.jump(0)
+
+    def jump(self, index):
+        self.listing.selectRow(index)
+        self.listing.scrollToItem(self.listing.item(index, 0))
+
+    def show_event(self, *args):
+        row_id = self.listing.currentRow()
+        if row_id < 0:
+            return
+        db = session.connect(self.folder)
+        try:
+            data = db.execute(
+                "SELECT data FROM events WHERE id=?", (self.events[row_id][0],)
+            ).fetchone()
+            e = json.loads(data[0])
+        finally:
+            db.close()
+        self.current = e
+        self.trace.image = QPixmap()
+        self.zoom.clear()
+        self.trace.track = e["trajetoria"]
+        if "original" in e:
+            self.trace.image = QPixmap(str(self.folder / e["original"]))
+            self.zoom.setPixmap(
+                QPixmap(str(self.folder / e["ampliada"])).scaled(
+                    270, 230, Qt.KeepAspectRatio, Qt.FastTransformation
+                )
+            )
+        self.trace.update()
+        self.detail.setText(
+            f"{e['velocidade']} px/s • {e['area_media']} px² • "
+            f"{len(e['trajetoria'])} observações • Hipótese sem identificação de espécie. "
+            + e.get("erro", "")
+        )
+
+    def review(self, status):
+        n = self.listing.currentRow()
+        if n >= 0:
+            db = session.connect(self.folder)
+            with db:
+                db.execute(
+                    "UPDATE events SET status=? WHERE id=?", (status, self.events[n][0])
+                )
+            db.close()
+            self.listing.item(n, 5).setText(status)
+
+    def clip(self):
+        if self.listing.currentRow() >= 0 and "clipe" in self.current:
+            QDesktopServices.openUrl(
+                QUrl.fromLocalFile(str(self.folder / self.current["clipe"]))
+            )
+
+    def results(self):
+        if self.folder:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.folder)))
+
+    def export(self):
+        if not self.folder:
+            return
+        folder = self.folder
+
+        def write(worker):
+            db = session.connect(folder)
+            try:
+                report.export(db, folder)
+            finally:
+                db.close()
+
+        self.launch(
+            write,
+            lambda _: self.progress(1, "Relatórios salvos em " + str(folder)),
+            "Exportando…",
+            cancellable=False,
+        )
+
+    def closeEvent(self, event):
+        if self.worker:
+            if self.cancellable:
+                self.cancel()
+            event.ignore()
+            self.status.setText("Aguarde o término da tarefa e feche novamente.")
+            return
+        self.pool.clear()
+        self.pool.waitForDone()
+        self.gpu.kill()
+        self.gpu.waitForFinished(1000)
+        event.accept()
