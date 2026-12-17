@@ -8,7 +8,7 @@ from pathlib import Path
 import psutil
 import cv2 as cv
 from PySide6.QtCore import QDateTime, QProcess, Qt, QThreadPool, QTimer, QUrl, Signal
-from PySide6.QtGui import QDesktopServices, QImage, QPixmap
+from PySide6.QtGui import QDesktopServices, QImage, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -334,6 +334,16 @@ class Window(QMainWindow):
         page = QWidget()
         self.tabs.addTab(page, "Ocorrências")
         layout = QVBoxLayout(page)
+        for key, status in (
+            ("V", "Confirmada"),
+            ("F", "Descartada"),
+            ("R", "Pendente"),
+        ):
+            shortcut = QShortcut(QKeySequence(key), page)
+            shortcut.setContext(Qt.WidgetWithChildrenShortcut)
+            shortcut.activated.connect(
+                lambda status=status: self.review(status, advance=True)
+            )
         self.refresh_button = button("Atualizar ocorrências", self.refresh_review)
         self.page_back = button("Página anterior", lambda: self.page_review(-1))
         self.page_next = button("Próxima página", lambda: self.page_review(1))
@@ -372,9 +382,9 @@ class Window(QMainWindow):
         self.detail.setWordWrap(True)
         layout.addWidget(self.detail)
         self.review_buttons = [
-            button("Confirmar", lambda: self.review("Confirmada")),
-            button("Descartar", lambda: self.review("Descartada")),
-            button("Reabrir", lambda: self.review("Pendente")),
+            button("Confirmar (V)", lambda: self.review("Confirmada")),
+            button("Falso positivo (F)", lambda: self.review("Descartada")),
+            button("Reabrir (R)", lambda: self.review("Pendente")),
         ]
         self.export_button = button("Exportar CSV, JSON e HTML", self.export)
         row(
@@ -851,9 +861,9 @@ class Window(QMainWindow):
         )
         self.trace.update()
 
-    def review(self, status):
+    def review(self, status, advance=False):
         n = self.listing.currentRow()
-        if n >= 0:
+        if n >= 0 and self.folder and self.worker is None:
             db = session.connect(self.folder)
             with db:
                 db.execute(
@@ -861,6 +871,10 @@ class Window(QMainWindow):
                 )
             db.close()
             self.listing.item(n, 5).setText(status)
+            if advance and n + 1 < self.listing.rowCount():
+                self.jump(n + 1)
+            elif advance and self.page_next.isEnabled():
+                self.page_review(1)
 
     def clip(self):
         n = self.listing.currentRow()

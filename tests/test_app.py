@@ -340,6 +340,11 @@ class Sample(unittest.TestCase):
             self.assertEqual(win.listing.rowCount(), 1)
             self.assertFalse(win.trace.image.isNull())
             win.review("Confirmada")
+            win.listing.setFocus()
+            QTest.keyClick(win.listing, Qt.Key_F)
+            self.assertEqual(win.listing.item(0, 5).text(), "Descartada")
+            QTest.keyClick(win.listing, Qt.Key_V)
+            self.assertEqual(win.listing.item(0, 5).text(), "Confirmada")
             win.export()
             wait(lambda: not win.worker)
             with patch(
