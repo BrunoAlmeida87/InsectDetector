@@ -123,6 +123,25 @@ class Sample(unittest.TestCase):
         self.assertFalse(detect(10, 3, True))
         self.assertTrue(detect(80, 20, True))
 
+    def test_edge_mask(self):
+        def detect(ignore_edges):
+            d = Detector(
+                Settings(
+                    mode=MODES[2], ignore_edges=ignore_edges,
+                    minimum=1, persistence=2,
+                )
+            )
+            events = []
+            for i in range(12):
+                frame = np.zeros((100, 200), np.uint8)
+                frame[30 + i * 2 : 33 + i * 2, 3:6] = 180
+                events.extend(d.step(frame, i, i / 15))
+            events.extend(d.events(d.tracks))
+            return events
+
+        self.assertTrue(detect(False))
+        self.assertFalse(detect(True))
+
     def test_resume(self):
         self.create()
 
@@ -249,13 +268,18 @@ class Sample(unittest.TestCase):
                 time.sleep(0.01)
             self.assertFalse(win.trace.image.isNull())
             self.assertFalse(win.zoom.pixmap().isNull())
-            with patch("insect.ui.QDesktopServices.openUrl", return_value=True) as opened:
-                win.clip()
-                while win.worker and time.monotonic() < deadline:
-                    app.processEvents()
-                    time.sleep(0.01)
-                self.assertIsNone(win.worker)
-                opened.assert_called_once()
+            win.clip()
+            while win.worker and time.monotonic() < deadline:
+                app.processEvents()
+                time.sleep(0.01)
+            self.assertIsNone(win.worker)
+            self.assertTrue(win.clip_dialog.isVisible())
+            self.assertFalse(win.clip_dialog.frame_pixmap.isNull())
+            win.clip_dialog.toggle_playback()
+            self.assertFalse(win.clip_dialog.timer_clip.isActive())
+            win.clip_dialog.seek_frame(10)
+            self.assertEqual(win.clip_dialog.seek_clip.value(), 10)
+            win.clip_dialog.close()
             db = session.connect(self.folder)
             saved, media = db.execute(
                 "SELECT data,media FROM events WHERE id=?", (key,)
@@ -264,6 +288,8 @@ class Sample(unittest.TestCase):
             self.assertEqual(media, 1)
             self.assertTrue((self.folder / json.loads(saved)["clipe"]).exists())
         finally:
+            if hasattr(win, "clip_dialog"):
+                win.clip_dialog.close()
             if win.worker:
                 win.cancel()
                 win.worker.wait()

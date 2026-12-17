@@ -24,6 +24,7 @@ class Settings:
     background: bool = True
     difference: bool = True
     ignore_clock: bool = False
+    ignore_edges: bool = False
     gpu: bool = True
 
     @property
@@ -70,12 +71,19 @@ class Detector:
             return []
         contrast = cv.absdiff(gray, cv.blur(gray, (9, 9)))
         mask &= cv.compare(contrast, c.contrast, cv.CMP_GE)
-        if c.ignore_clock:
+        if c.ignore_clock or c.ignore_edges:
             full_h, full_w = self.full_shape
             left, top = self.offset
-            clock_w = max(0, min(gray.shape[1], int(full_w * 0.32) - left))
-            clock_h = max(0, min(gray.shape[0], int(full_h * 0.08) - top))
-            mask[:clock_h, :clock_w] = 0
+            if c.ignore_clock:
+                clock_w = max(0, min(gray.shape[1], int(full_w * 0.40) - left))
+                clock_h = max(0, min(gray.shape[0], int(full_h * 0.08) - top))
+                mask[:clock_h, :clock_w] = 0
+            if c.ignore_edges:
+                margin_x, margin_y = int(full_w * 0.05), int(full_h * 0.05)
+                mask[:, : max(0, margin_x - left)] = 0
+                mask[:, max(0, full_w - margin_x - left) :] = 0
+                mask[: max(0, margin_y - top), :] = 0
+                mask[max(0, full_h - margin_y - top) :, :] = 0
         if cv.countNonZero(mask) > max(2000, gray.size * 0.12):
             self.overloads += 1
             return []

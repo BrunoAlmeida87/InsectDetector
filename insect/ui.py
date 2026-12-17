@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import psutil
+import cv2 as cv
 from PySide6.QtCore import QDateTime, QProcess, Qt, QThreadPool, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QImage, QPixmap
 from PySide6.QtWidgets import (
@@ -90,6 +91,83 @@ def clock():
     w.setDisplayFormat("dd/MM/yyyy HH:mm:ss")
     w.setCalendarPopup(True)
     return w
+
+
+class ClipDialog(QDialog):
+    """Play an evidence clip with the decoder already bundled in the executable."""
+
+    def __init__(self, path, parent=None):
+        super().__init__(parent)
+        self.capture = cv.VideoCapture(str(path))
+        if not self.capture.isOpened():
+            raise ValueError(f"Não foi possível abrir o clipe: {path}")
+        self.setWindowTitle(f"Clipe da ocorrência — {path.name}")
+        self.resize(900, 600)
+        layout = QVBoxLayout(self)
+        self.picture = QLabel("Carregando clipe…")
+        self.picture.setAlignment(Qt.AlignCenter)
+        self.picture.setMinimumSize(500, 300)
+        layout.addWidget(self.picture, 1)
+        self.seek_clip = QSlider(Qt.Horizontal)
+        self.seek_clip.setRange(0, max(0, int(self.capture.get(cv.CAP_PROP_FRAME_COUNT)) - 1))
+        self.seek_clip.sliderMoved.connect(self.seek_frame)
+        layout.addWidget(self.seek_clip)
+        self.play_button = button("Pausar", self.toggle_playback)
+        self.position = QLabel()
+        row(layout, self.play_button, self.position, None)
+        self.timer_clip = QTimer(self)
+        fps = self.capture.get(cv.CAP_PROP_FPS) or 15
+        self.timer_clip.setInterval(round(1000 / max(1, min(fps, 60))))
+        self.timer_clip.timeout.connect(self.next_frame)
+        self.frame_pixmap = QPixmap()
+        self.next_frame()
+        self.timer_clip.start()
+
+    def next_frame(self):
+        ok, frame = self.capture.read()
+        if not ok:
+            self.timer_clip.stop()
+            self.play_button.setText("Reproduzir")
+            return
+        h, w = frame.shape[:2]
+        self.frame_pixmap = QPixmap.fromImage(
+            QImage(frame.data, w, h, frame.strides[0], QImage.Format_BGR888).copy()
+        )
+        self.draw_frame()
+        index = max(0, int(self.capture.get(cv.CAP_PROP_POS_FRAMES)) - 1)
+        self.seek_clip.blockSignals(True)
+        self.seek_clip.setValue(index)
+        self.seek_clip.blockSignals(False)
+        self.position.setText(f"{index / max(1, self.capture.get(cv.CAP_PROP_FPS)):.1f} s")
+
+    def draw_frame(self):
+        if not self.frame_pixmap.isNull():
+            self.picture.setPixmap(self.frame_pixmap.scaled(
+                self.picture.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation
+            ))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.draw_frame()
+
+    def seek_frame(self, index):
+        self.capture.set(cv.CAP_PROP_POS_FRAMES, index)
+        self.next_frame()
+
+    def toggle_playback(self):
+        if self.timer_clip.isActive():
+            self.timer_clip.stop()
+            self.play_button.setText("Reproduzir")
+        else:
+            if self.capture.get(cv.CAP_PROP_POS_FRAMES) >= self.capture.get(cv.CAP_PROP_FRAME_COUNT):
+                self.capture.set(cv.CAP_PROP_POS_FRAMES, 0)
+            self.timer_clip.start()
+            self.play_button.setText("Pausar")
+
+    def closeEvent(self, event):
+        self.timer_clip.stop()
+        self.capture.release()
+        super().closeEvent(event)
 
 
 class Window(QMainWindow):
@@ -230,6 +308,7 @@ class Window(QMainWindow):
             ("flow", "Fluxo óptico"),
             ("gpu", "Tentar decodificar com CUDA"),
             ("ignore_clock", "Ignorar relógio no canto superior esquerdo"),
+            ("ignore_edges", "Ignorar margens externas (5%)"),
         ]:
             box = QCheckBox(title)
             box.setChecked(True)
@@ -789,7 +868,7 @@ class Window(QMainWindow):
             return
         event = self.current
         if "clipe" in event and (self.folder / event["clipe"]).exists():
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.folder / event["clipe"])))
+            self.open_clip(self.folder / event["clipe"])
             return
         key = self.events[n][0]
         folder = self.folder
@@ -813,10 +892,18 @@ class Window(QMainWindow):
         def open_clip(current):
             if self.listing.currentRow() == n:
                 self.show_event()
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder / current["clipe"])))
-            self.status.setText("Clipe aberto no reprodutor padrão.")
+            self.open_clip(folder / current["clipe"])
 
         self.launch(generate, open_clip, "Gerando clipe da ocorrência…")
+
+    def open_clip(self, path):
+        try:
+            self.clip_dialog = ClipDialog(path, self)
+        except ValueError as exc:
+            QMessageBox.warning(self, "Clipe indisponível", str(exc))
+            return
+        self.clip_dialog.show()
+        self.status.setText("Clipe aberto no aplicativo.")
 
     def results(self):
         if self.folder:
