@@ -2,6 +2,7 @@ import json
 import logging
 import shutil
 import time
+from bisect import bisect_left
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -106,13 +107,27 @@ def clock():
 
 
 class ClipDialog(QDialog):
-    """Play an evidence clip with the decoder already bundled in the executable."""
+    """Reproduz o clipe inteiro ou ampliado, seguindo a trajetória estimada."""
 
-    def __init__(self, path, parent=None):
+    def __init__(self, path, event=None, videos=(), parent=None):
         super().__init__(parent)
         self.capture = cv.VideoCapture(str(path))
         if not self.capture.isOpened():
             raise ValueError(f"Não foi possível abrir o clipe: {path}")
+        self.occurrence = event or {}
+        self.trajectory = sorted(self.occurrence.get("trajetoria", []), key=lambda p: p[0])
+        self.track_frames = [p[0] for p in self.trajectory]
+        self.zoomed = False
+        self.last_frame = None
+        self.frame_index = 0
+        self.fps = self.capture.get(cv.CAP_PROP_FPS) or 15
+        lookup = {v.path: v for v in videos}
+        source = lookup.get(self.occurrence.get("arquivo"))
+        self.source_fps = source.fps if source else self.fps
+        self.center_seconds = (
+            report.clip_offset(self.occurrence, lookup)
+            if source else min(5, self.occurrence.get("segundos", 5))
+        )
         self.setWindowTitle(f"Clipe da ocorrência — {path.name}")
         self.resize(900, 600)
         layout = QVBoxLayout(self)
@@ -125,11 +140,16 @@ class ClipDialog(QDialog):
         self.seek_clip.sliderMoved.connect(self.seek_frame)
         layout.addWidget(self.seek_clip)
         self.play_button = button("Pausar", self.toggle_playback)
+        self.zoom_button = button("Zoom no alvo (4×)", self.toggle_zoom)
+        self.zoom_button.setEnabled(bool(self.occurrence))
+        self.zoom_button.setToolTip(
+            "Amplia os pixels e acompanha a trajetória estimada. "
+            "Alterne para conferir o contexto inteiro."
+        )
         self.position = QLabel()
-        row(layout, self.play_button, self.position, None)
+        row(layout, self.play_button, self.zoom_button, self.position, None)
         self.timer_clip = QTimer(self)
-        fps = self.capture.get(cv.CAP_PROP_FPS) or 15
-        self.timer_clip.setInterval(round(1000 / max(1, min(fps, 60))))
+        self.timer_clip.setInterval(round(1000 / max(1, min(self.fps, 60))))
         self.timer_clip.timeout.connect(self.next_frame)
         self.frame_pixmap = QPixmap()
         self.next_frame()
@@ -141,22 +161,58 @@ class ClipDialog(QDialog):
             self.timer_clip.stop()
             self.play_button.setText("Reproduzir")
             return
+        index = max(0, int(self.capture.get(cv.CAP_PROP_POS_FRAMES)) - 1)
+        self.last_frame = frame
+        self.frame_index = index
+        self.draw_frame()
+        self.seek_clip.blockSignals(True)
+        self.seek_clip.setValue(index)
+        self.seek_clip.blockSignals(False)
+        self.position.setText(f"{index / self.fps:.1f} s")
+
+    def target_at(self, index):
+        """Interpola a posição do alvo no quadro correspondente do original."""
+        if not self.trajectory:
+            return self.occurrence.get("x", 0), self.occurrence.get("y", 0)
+        source_frame = self.occurrence.get("frame", self.track_frames[0]) + (
+            index / self.fps - self.center_seconds
+        ) * self.source_fps
+        right = bisect_left(self.track_frames, source_frame)
+        if right == 0:
+            return self.trajectory[0][1:3]
+        if right == len(self.trajectory):
+            return self.trajectory[-1][1:3]
+        before, after = self.trajectory[right - 1], self.trajectory[right]
+        fraction = (source_frame - before[0]) / max(1, after[0] - before[0])
+        return (
+            before[1] + fraction * (after[1] - before[1]),
+            before[2] + fraction * (after[2] - before[2]),
+        )
+
+    def draw_frame(self):
+        if self.last_frame is None:
+            return
+        frame = self.last_frame
+        if self.zoomed:
+            h, w = frame.shape[:2]
+            crop_w, crop_h = max(1, w // 4), max(1, h // 4)
+            x, y = self.target_at(self.frame_index)
+            left = max(0, min(w - crop_w, round(x - crop_w / 2)))
+            top = max(0, min(h - crop_h, round(y - crop_h / 2)))
+            frame = frame[top:top + crop_h, left:left + crop_w].copy()
         h, w = frame.shape[:2]
         self.frame_pixmap = QPixmap.fromImage(
             QImage(frame.data, w, h, frame.strides[0], QImage.Format_BGR888).copy()
         )
-        self.draw_frame()
-        index = max(0, int(self.capture.get(cv.CAP_PROP_POS_FRAMES)) - 1)
-        self.seek_clip.blockSignals(True)
-        self.seek_clip.setValue(index)
-        self.seek_clip.blockSignals(False)
-        self.position.setText(f"{index / max(1, self.capture.get(cv.CAP_PROP_FPS)):.1f} s")
+        self.picture.setPixmap(self.frame_pixmap.scaled(
+            self.picture.size(), Qt.KeepAspectRatio,
+            Qt.FastTransformation if self.zoomed else Qt.SmoothTransformation,
+        ))
 
-    def draw_frame(self):
-        if not self.frame_pixmap.isNull():
-            self.picture.setPixmap(self.frame_pixmap.scaled(
-                self.picture.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation
-            ))
+    def toggle_zoom(self):
+        self.zoomed = not self.zoomed
+        self.zoom_button.setText("Vídeo inteiro" if self.zoomed else "Zoom no alvo (4×)")
+        self.draw_frame()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -1318,7 +1374,7 @@ class Window(QMainWindow):
             return
         event = self.current
         if "clipe" in event and (self.folder / event["clipe"]).exists():
-            self.open_clip(self.folder / event["clipe"])
+            self.open_clip(self.folder / event["clipe"], event)
             return
         key = self.events[n][0]
         folder = self.folder
@@ -1342,13 +1398,13 @@ class Window(QMainWindow):
         def open_clip(current):
             if self.listing.currentRow() == n:
                 self.show_event()
-            self.open_clip(folder / current["clipe"])
+            self.open_clip(folder / current["clipe"], current)
 
         self.launch(generate, open_clip, "Gerando clipe da ocorrência…")
 
-    def open_clip(self, path):
+    def open_clip(self, path, event):
         try:
-            self.clip_dialog = ClipDialog(path, self)
+            self.clip_dialog = ClipDialog(path, event, self.videos, self)
         except ValueError as exc:
             QMessageBox.warning(self, "Clipe indisponível", str(exc))
             return

@@ -12,6 +12,45 @@ import cv2 as cv
 from .video import decode, preview
 
 
+def clip_segments(event, videos):
+    """Trechos efetivamente usados no clipe, inclusive vídeos adjacentes."""
+    video = videos[event["arquivo"]]
+    center = video.date + timedelta(seconds=event["segundos"])
+    begin, end = center - timedelta(seconds=5), center + timedelta(seconds=5)
+    ranges = []
+    for v in videos.values():
+        a, b = max(begin, v.date), min(end, v.end)
+        if v != video:
+            if v.date < video.date:
+                b = min(b, video.date)
+            else:
+                a = max(a, video.end)
+        if a < b:
+            ranges.append((a, b, v))
+    segments = []
+    until = begin
+    for a, b, v in sorted(ranges, key=lambda r: r[0]):
+        start = max(a, until)
+        if start < b:
+            segments.append((start, b, v))
+            until = b
+    return segments
+
+
+def clip_offset(event, videos):
+    """Segundos entre o primeiro quadro gravado e o instante da ocorrência."""
+    video = videos[event["arquivo"]]
+    center = video.date + timedelta(seconds=event["segundos"])
+    elapsed = 0.0
+    for start, end, _ in clip_segments(event, videos):
+        if center <= start:
+            break
+        elapsed += (min(center, end) - start).total_seconds()
+        if center <= end:
+            break
+    return elapsed
+
+
 def evidence(folder, key, event, videos, check):
     video = videos[event["arquivo"]]
     image = preview(video, event["segundos"])
@@ -24,19 +63,6 @@ def evidence(folder, key, event, videos, check):
         if not ok:
             raise ValueError("Falha na codificação PNG")
         (folder / names[name]).write_bytes(encoded.tobytes())
-    center = video.date + timedelta(seconds=event["segundos"])
-    begin, end = center - timedelta(seconds=5), center + timedelta(seconds=5)
-    # Prefer the actual source, using adjacent files only outside its span.
-    ranges = []
-    for v in videos.values():
-        a, b = max(begin, v.date), min(end, v.end)
-        if v != video:
-            if v.date < video.date:
-                b = min(b, video.date)
-            else:
-                a = max(a, video.end)
-        if a < b:
-            ranges.append((a, b, v))
     count = 0
     rate = Fraction(video.fps).limit_denominator(1000)
     with av.open(str(folder / names["clipe"]), "w") as out:
@@ -50,11 +76,7 @@ def evidence(folder, key, event, videos, check):
         )
         stream.pix_fmt = "yuv420p"
         stream.bit_rate = 4_000_000
-        until = begin
-        for a, b, v in sorted(ranges, key=lambda r: r[0]):
-            start = max(a, until)
-            if start >= b:
-                continue
+        for start, b, v in clip_segments(event, videos):
             for _, t, frame in decode(v, (start - v.date).total_seconds()):
                 check()
                 if t >= (b - v.date).total_seconds():
@@ -66,7 +88,6 @@ def evidence(folder, key, event, videos, check):
                 for packet in stream.encode(frame):
                     out.mux(packet)
                 count += 1
-            until = b
         for packet in stream.encode():
             out.mux(packet)
     if not count:

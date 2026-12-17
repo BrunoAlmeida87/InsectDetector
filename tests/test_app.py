@@ -18,7 +18,7 @@ from PySide6.QtWidgets import QApplication
 
 from insect import report, session, video
 from insect.detection import MODES, Detector, Settings
-from insect.ui import Window
+from insect.ui import ClipDialog, Window
 from tests.synthetic import generate
 
 
@@ -213,6 +213,25 @@ class Sample(unittest.TestCase):
         with av.open(str(folder / names["clipe"])) as clip:
             self.assertEqual(sum(1 for _ in clip.decode(video=0)), 150)
 
+    def test_clip_zoom_follows_trajectory(self):
+        QApplication.instance() or QApplication([])
+        event = dict(
+            arquivo=self.v.path, segundos=5, frame=75, x=120, y=30,
+            trajetoria=[[70, 100, 30], [75, 120, 30], [80, 140, 40]],
+        )
+        dlg = ClipDialog(self.path, event, [self.v])
+        try:
+            dlg.timer_clip.stop()
+            self.assertEqual(dlg.target_at(75), (120, 30))
+            self.assertEqual(dlg.target_at(77.5), (130, 35))
+            dlg.seek_frame(75)
+            dlg.zoom_button.click()
+            self.assertEqual((dlg.frame_pixmap.width(), dlg.frame_pixmap.height()), (80, 48))
+            dlg.zoom_button.click()
+            self.assertEqual((dlg.frame_pixmap.width(), dlg.frame_pixmap.height()), (320, 192))
+        finally:
+            dlg.close()
+
     def test_formats_seek(self):
         for ext in ("mp4", "avi", "mov", "mkv", "ts"):
             path = self.root / ("video." + ext)
@@ -286,6 +305,19 @@ class Sample(unittest.TestCase):
             self.assertIsNone(win.worker)
             self.assertTrue(win.clip_dialog.isVisible())
             self.assertFalse(win.clip_dialog.frame_pixmap.isNull())
+            full_size = win.clip_dialog.frame_pixmap.size()
+            center = round(win.clip_dialog.center_seconds * win.clip_dialog.fps)
+            x, y = win.clip_dialog.target_at(center)
+            self.assertAlmostEqual(x, event["x"], delta=1)
+            self.assertAlmostEqual(y, event["y"], delta=1)
+            win.clip_dialog.zoom_button.click()
+            self.assertTrue(win.clip_dialog.zoomed)
+            self.assertEqual(win.clip_dialog.frame_pixmap.width(), full_size.width() // 4)
+            self.assertEqual(win.clip_dialog.frame_pixmap.height(), full_size.height() // 4)
+            win.clip_dialog.seek_frame(center)
+            self.assertFalse(win.clip_dialog.frame_pixmap.isNull())
+            win.clip_dialog.zoom_button.click()
+            self.assertEqual(win.clip_dialog.frame_pixmap.size(), full_size)
             win.clip_dialog.toggle_playback()
             self.assertFalse(win.clip_dialog.timer_clip.isActive())
             win.clip_dialog.seek_frame(10)
