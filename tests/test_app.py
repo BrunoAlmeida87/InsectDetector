@@ -169,6 +169,17 @@ class Sample(unittest.TestCase):
         self.assertTrue(rows)
         e = rows[0]
         self.assertTrue(all(72 <= p[0] < 98 for p in e["trajetoria"]))
+        db = session.connect(self.folder)
+        self.assertFalse(session.pending(db))
+        self.assertEqual(db.execute("SELECT media FROM events WHERE id=?", (e["id"],)).fetchone(), (0,))
+        self.assertFalse((self.folder / f'{e["id"]}.mp4').exists())
+        event = json.loads(db.execute("SELECT data FROM events WHERE id=?", (e["id"],)).fetchone()[0])
+        names = report.evidence(self.folder, e["id"], event, {self.v.path: self.v}, lambda: None)
+        event.update(names)
+        e.update(names)
+        with db:
+            db.execute("UPDATE events SET data=?,media=1 WHERE id=?", (json.dumps(event), e["id"]))
+        db.close()
         with av.open(str(self.folder / e["clipe"])) as clip:
             self.assertGreaterEqual(sum(1 for _ in clip.decode(video=0)), 145)
         for col in ["original", "ampliada"]:
@@ -338,6 +349,7 @@ class Sample(unittest.TestCase):
             win.resume.click()
             wait(lambda: not win.worker)
             self.assertEqual(win.listing.rowCount(), 1)
+            wait(lambda: not win.trace.image.isNull())
             self.assertFalse(win.trace.image.isNull())
             win.review("Confirmada")
             win.listing.setFocus()

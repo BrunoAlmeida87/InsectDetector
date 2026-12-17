@@ -24,7 +24,6 @@ import numpy as np
 
 from . import learning
 from .detection import Detector, Settings
-from .report import evidence
 from .video import Video, decode, ordered
 
 # Intervalo entre gravações de estado. O estado inclui o fundo em float32
@@ -374,7 +373,7 @@ def parallel(folder, todo, workers, spans, total, finished, check, paused, updat
                 running.set()
                 current = finished + sum(done)
                 update(
-                    0.85 * current / total,
+                    current / total,
                     f"Analisando {len(todo) - len(remaining)}/{len(todo)} • "
                     f"{workers} vídeos em paralelo",
                 )
@@ -418,56 +417,19 @@ def run(folder, check=lambda: None, update=lambda fraction, message: None, pause
                     b,
                     check,
                     lambda s: update(
-                        0.85 * (finished + s) / total,
+                        (finished + s) / total,
                         f"Analisando {n}/{len(videos)}",
                     ),
                     model,
                 )
                 finished += spans[n - 1]
-        lookup = {v.path: v for v in videos}
-        # Só os ids ficam em memória; cada trajetória é lida na sua vez.
-        queue = [
-            key
-            for (key,) in db.execute(
-                "SELECT id FROM events WHERE media=0 AND status!=? ORDER BY id",
-                (learning.FILTERED,),
-            )
-        ]
-        for step, key in enumerate(queue):
-            check()
-            update(
-                0.85 + 0.15 * step / len(queue),
-                f"Gerando evidências {step + 1}/{len(queue)}",
-            )
-            (payload,) = db.execute(
-                "SELECT data FROM events WHERE id=?", (key,)
-            ).fetchone()
-            event = json.loads(payload)
-            try:
-                event.update(evidence(folder, key, event, lookup, check))
-                media = 1
-            except Cancelled:
-                raise
-            except Exception as exc:
-                logging.exception("Evidência %s", key)
-                event["erro"] = str(exc) or type(exc).__name__
-                media = -1
-            with db:
-                db.execute(
-                    "UPDATE events SET data=?,media=? WHERE id=?",
-                    (json.dumps(event), media, key),
-                )
         failures = db.execute("SELECT count(*) FROM files WHERE error!=''").fetchone()[
             0
         ]
-        missing = db.execute("SELECT count(*) FROM events WHERE media=-1").fetchone()[0]
         filtered = db.execute(
             "SELECT count(*) FROM events WHERE status=?", (learning.FILTERED,)
         ).fetchone()[0]
-        message = (
-            f"Concluído • {failures} arquivo(s) com erro • "
-            f"{missing} evidência(s) incompleta(s)"
-        )
+        message = f"Concluído • {failures} arquivo(s) com erro • clipes sob demanda"
         if filtered:
             message += f" • {filtered} filtrada(s) pelo modelo"
         update(1, message)
@@ -476,12 +438,9 @@ def run(folder, check=lambda: None, update=lambda fraction, message: None, pause
 
 
 def pending(db):
-    """Há vídeos ou evidências por concluir nesta análise?"""
+    """Há vídeos por analisar nesta sessão? Clipes são criados sob demanda."""
     files = db.execute("SELECT count(*) FROM files WHERE done=0").fetchone()[0]
-    media = db.execute(
-        "SELECT count(*) FROM events WHERE media=0 AND status!=?", (learning.FILTERED,)
-    ).fetchone()[0]
-    return bool(files or media)
+    return bool(files)
 
 
 def reevaluate(folder, model, cutoff):
