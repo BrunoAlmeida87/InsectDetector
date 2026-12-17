@@ -1,6 +1,14 @@
 # Gerar o executável x64
 
-Use uma pasta de compilação vazia fora do repositório, Python 3.12 e Go 1.24.6 no PATH. Os comandos a seguir são para Linux. Ajuste o caminho do projeto se necessário.
+No Windows, execute na raiz do projeto:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File portable\build_windows.ps1
+```
+
+O script baixa o runtime Python 3.12, o Go 1.24.6 caso não esteja no PATH e as wheels Windows x64. Ele gera `InsectDetector.exe` na raiz, executa `--self-test` e mantém os arquivos intermediários em `.build`. É necessário ter Python com pip e acesso à internet na compilação. O executável final funciona sem instalação e sem internet. Ele não é versionado no Git devido ao tamanho; gere-o novamente após mudanças no código.
+
+Em Linux, use uma pasta de compilação vazia fora do repositório, Python com pip e Go 1.24.6 no PATH. Ajuste o caminho do projeto se necessário:
 
 ```sh
 curl -fsSL https://api.nuget.org/v3-flatcontainer/python/3.12.10/python.3.12.10.nupkg -o python.zip

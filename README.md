@@ -4,6 +4,8 @@ Aplicativo desktop em português do Brasil para localizar movimentos pequenos em
 
 ## Versão portátil para Windows 10/11 x64
 
+O clone do repositório contém o código-fonte. Para gerar `InsectDetector.exe`, siga [a receita de compilação](portable/README.md). O executável não está incluído no Git.
+
 Abra **InsectDetector.exe** com dois cliques. Ele já inclui o Python e as dependências e funciona sem internet. Aguarde a extração temporária a cada abertura e reserve pelo menos 1 GB livre, além do espaço para os resultados. Ao fechar, os componentes temporários são removidos e as análises permanecem em `%LOCALAPPDATA%\InsectDetector`. Se a janela não aparecer, consulte `inicializacao.log` nessa pasta. O executável não tem assinatura digital.
 
 Para testar o pacote, execute `InsectDetector.exe --self-test` no prompt e confira o resultado em inicializacao.log. Consulte [a receita de compilação](portable/README.md) para gerar o executável a partir do código.
