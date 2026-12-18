@@ -29,6 +29,26 @@ HOLD = 0.7
 BUSY = 0.3
 # Fração mínima dos quadros da trajetória em que o alvo foi visto.
 HIT = 0.4
+# Memória de movimento grande: segundos, antes e depois de um objeto grande se
+# mexer (mão, braço, roupa, cortina), em que a área dele não abre trajetórias e
+# conta contra as que passam por ela. Dedos e tecido que se mexem junto com o
+# corpo viram manchas do tamanho de um inseto; um inseto se move sozinho.
+MEMORY = 1.5
+# Pixels em movimento numa célula para ela fazer parte de um objeto grande.
+PART = 5
+# Fração máxima da trajetória dentro dessa memória.
+BODY = 0.5
+# Piso do limiar da máscara suave, em níveis de cinza. Achar objetos grandes não
+# precisa da sensibilidade de "Alvos fracos"; abaixo disso, compressão forte e
+# granulado parecem movimento grande.
+SOFT = 6
+# Células dentro da memória em mais que CONSTANT do tempo recente (média com
+# constante de TAU segundos) são vegetação ou cortina sempre balançando, não uma
+# pessoa que se mexe de vez em quando: ali a memória não vale, e quem cuida são
+# o limiar adaptativo e o filtro de movimento constante. Sem isso, um inseto que
+# passe na frente das folhas nunca seria detectado.
+CONSTANT = 0.6
+TAU = 12.0
 
 # Valores padrão da primeira versão, usados no comparativo e para completar
 # sessões antigas: uma análise salva retoma exatamente com o comportamento
@@ -37,26 +57,28 @@ OLD_DEFAULTS = dict(
     mode=MODES[1], sensitivity=65, minimum=1, maximum=400, contrast=10,
     speed=650, persistence=4, noise=6, ignore_clock=False, ignore_edges=False,
 )
-LEGACY = dict(version=1, adaptive=False, clutter=False, displacement=0, coherence=0)
+LEGACY = dict(
+    version=1, adaptive=False, clutter=False, displacement=0, coherence=0, body=False
+)
 
 # Perfis completos: aplicar um perfil redefine todos os limiares ajustáveis.
-# Calibrados com tests/benchmark.py (três cenas noturnas sintéticas); confirme
+# Calibrados com tests/benchmark.py (quatro cenas noturnas sintéticas); confirme
 # sempre com trechos reais revisados.
 PRESETS = {
     "Equilibrado (recomendado)": dict(
         sensitivity=70, minimum=2, maximum=400, contrast=8, speed=600,
         persistence=5, noise=8, displacement=6, coherence=25,
-        adaptive=True, clutter=True,
+        adaptive=True, clutter=True, body=True,
     ),
     "Menos falsos alertas": dict(
         sensitivity=62, minimum=2, maximum=300, contrast=12, speed=450,
         persistence=6, noise=10, displacement=10, coherence=30,
-        adaptive=True, clutter=True,
+        adaptive=True, clutter=True, body=True,
     ),
     "Alvos fracos (mais alertas)": dict(
         sensitivity=80, minimum=2, maximum=500, contrast=7, speed=800,
         persistence=5, noise=5, displacement=5, coherence=25,
-        adaptive=True, clutter=True,
+        adaptive=True, clutter=True, body=True,
     ),
 }
 DEFAULT_PRESET = next(iter(PRESETS))
@@ -86,6 +108,8 @@ class Settings:
     clutter: bool = True
     displacement: int = 6
     coherence: int = 25
+    # Memória de movimento grande. Sessões salvas antes dela continuam sem.
+    body: bool = True
     # Processamento e triagem; não alteram a detecção em si.
     workers: int = 0
     model_cutoff: int = 0
@@ -179,6 +203,11 @@ class Detector:
         self.noise = None
         # Fração recente de quadros com candidatos em cada célula.
         self.activity = None
+        # Último instante (s) de movimento grande em cada célula e fração recente
+        # do tempo com movimento grande (onde fica a pessoa, a cortina...).
+        self.body_time = None
+        self.body_level = None
+        self.body_clock = None
         self.unstable = 0
         self.seen = 0
         self.typical = 0.0
@@ -231,7 +260,8 @@ class Detector:
             cv.add(self.bg, delta, dst=self.bg)
             np.clip(self.bg, 0, 255, out=self.bg)
         diff = cv.absdiff(gray, before)
-        back = cv.absdiff(gray, cv.convertScaleAbs(self.bg))
+        ground = cv.convertScaleAbs(self.bg)
+        back = cv.absdiff(gray, ground)
         rate = 0.012 if self.high else 0.035
         if not self.modern:
             cv.accumulateWeighted(gray, self.bg, rate)
@@ -250,24 +280,25 @@ class Detector:
             mask = cv.compare(back if c.background else diff, low, cv.CMP_GE)
         if self.modern:
             self.update_background(gray, mask, rate)
+        if c.body and self.modern:
+            # Movimento de corpo, roupa ou cortina tem bordas suaves e é lento:
+            # quase não passa no limiar de cada pixel. A diferença entre o quadro
+            # e o fundo, ambos suavizados, com metade do limiar, o revela; a
+            # suavização antes da diferença cancela o granulado. Roda mesmo sem
+            # candidatos neste quadro: os dedos aparecem um instante depois.
+            soft = cv.compare(
+                cv.absdiff(cv.blur(gray, (5, 5)), cv.blur(ground, (5, 5))),
+                np.maximum(low // 2, SOFT),
+                cv.CMP_GE,
+            )
+            self.ignore(soft)
+            self.large_motion(soft)
         if not cv.countNonZero(mask):
             self.unstable = 0
             return []
         contrast = cv.absdiff(gray, cv.blur(gray, (9, 9)))
         mask &= cv.compare(contrast, c.contrast, cv.CMP_GE)
-        if c.ignore_clock or c.ignore_edges:
-            full_h, full_w = self.full_shape
-            left, top = self.offset
-            if c.ignore_clock:
-                clock_w = max(0, min(gray.shape[1], int(full_w * 0.40) - left))
-                clock_h = max(0, min(gray.shape[0], int(full_h * 0.08) - top))
-                mask[:clock_h, :clock_w] = 0
-            if c.ignore_edges:
-                margin_x, margin_y = int(full_w * 0.05), int(full_h * 0.05)
-                mask[:, : max(0, margin_x - left)] = 0
-                mask[:, max(0, full_w - margin_x - left) :] = 0
-                mask[: max(0, margin_y - top), :] = 0
-                mask[max(0, full_h - margin_y - top) :, :] = 0
+        self.ignore(mask)
         if cv.countNonZero(mask) > max(2000, gray.size * 0.12):
             self.overloads += 1
             self.unstable += 1
@@ -303,6 +334,55 @@ class Detector:
             peak = int(contrast[y : y + h, x : x + w].max())
             candidates.append((*map(float, centers[j]), area, peak))
         return candidates
+
+    def ignore(self, mask):
+        """Zera o relógio e as margens, se configurado."""
+        c = self.cfg
+        if c.ignore_clock or c.ignore_edges:
+            full_h, full_w = self.full_shape
+            left, top = self.offset
+            if c.ignore_clock:
+                clock_w = max(0, min(mask.shape[1], int(full_w * 0.40) - left))
+                clock_h = max(0, min(mask.shape[0], int(full_h * 0.08) - top))
+                mask[:clock_h, :clock_w] = 0
+            if c.ignore_edges:
+                margin_x, margin_y = int(full_w * 0.05), int(full_h * 0.05)
+                mask[:, : max(0, margin_x - left)] = 0
+                mask[:, max(0, full_w - margin_x - left) :] = 0
+                mask[: max(0, margin_y - top), :] = 0
+                mask[max(0, full_h - margin_y - top) :, :] = 0
+
+    def large_motion(self, mask):
+        """Marca as células de objetos com mais pixels em movimento que o maior inseto.
+
+        Junta, em células de CELL pixels, os pixels da máscara suave: o
+        movimento de mão, roupa ou cortina é contínuo, mas de pouco contraste, e
+        se quebra em pedaços do tamanho de um inseto na máscara normal.
+        """
+        h, w = mask.shape
+        rows, cols = -(-h // CELL), -(-w // CELL)
+        if self.body_time is None or self.body_time.shape != (rows, cols):
+            self.body_time = np.full((rows, cols), -1e9)
+            self.body_level = np.zeros((rows, cols), np.float32)
+        self.large = np.zeros((rows, cols), np.uint8)
+        if cv.countNonZero(mask) > self.cfg.maximum:
+            padded = cv.copyMakeBorder(
+                mask, 0, rows * CELL - h, 0, cols * CELL - w, cv.BORDER_CONSTANT, value=0
+            )
+            # Média por célula, exata porque o tamanho é múltiplo de CELL.
+            counts = cv.resize(padded, (cols, rows), interpolation=cv.INTER_AREA).astype(
+                np.float32
+            ) * (CELL * CELL / 255)
+            parts = (counts >= PART).astype(np.uint8)
+            n, labels = cv.connectedComponents(parts, connectivity=8)
+            if n > 1:
+                total = np.bincount(labels.ravel(), counts.ravel(), n)
+                big = np.flatnonzero(total > self.cfg.maximum)
+                big = big[big > 0]
+                if len(big):
+                    self.large = cv.dilate(
+                        np.isin(labels, big).astype(np.uint8), np.ones((3, 3), np.uint8)
+                    )
 
     def update_background(self, gray, mask, rate):
         """Atualiza o fundo só onde não há movimento, devagar onde há.
@@ -369,10 +449,20 @@ class Detector:
             self.previous = gray
             self.bg = gray.astype(np.float32)
             return []
+        self.large = None
         regions = self.regions(gray)
         guesses = self.predictions(gray, t)
         self.previous = gray
         busy = self.busy_cells(gray.shape, regions)
+        near = None
+        if self.large is not None:
+            self.body_time[self.large > 0] = t
+            elapsed = t - self.body_clock if self.body_clock is not None else 0.0
+            self.body_clock = t
+            rate = 1 - np.exp(-max(0.0, elapsed) / TAU)
+            recent = self.body_time >= t - MEMORY
+            self.body_level += np.float32(rate) * (recent - self.body_level)
+            near = recent & (self.body_level < CONSTANT)
         # Quadro com candidatos demais (quadro-chave, chuva, granulado forte):
         # prolonga trajetórias existentes, mas não inicia novas.
         # Pico súbito de candidatos (quadro-chave, flash, chuva): prolonga as
@@ -423,6 +513,8 @@ class Detector:
                     # Erro da previsão: pequeno para um alvo real, espalhado por
                     # toda a janela de busca quando a trajetória costura ruído.
                     point.append(round(miss, 2))
+                if near is not None:
+                    point.append(int(near[int(y) // CELL, int(x) // CELL]))
                 self.tracks[j].append(point)
                 linked.add(j)
                 used.add(k)
@@ -441,6 +533,11 @@ class Detector:
                 continue
             if busy is not None and busy[int(y) // CELL, int(x) // CELL]:
                 continue
+            if near is not None:
+                if near[int(y) // CELL, int(x) // CELL]:
+                    continue
+                active.append([[x, y, i, t, area, peak, 0.0, 0]])
+                continue
             active.append([[x, y, i, t, area, peak]])
         self.tracks = active
         return self.events(done)
@@ -450,11 +547,36 @@ class Detector:
         done, self.tracks = self.tracks, []
         return self.events(done)
 
+    def body(self, tr):
+        """Fração da trajetória a até MEMORY s de movimento grande no mesmo lugar.
+
+        Conta o movimento visto ao longo da trajetória e também o que veio logo
+        depois, como a mão que se mexe um instante após os dedos.
+        """
+        if self.body_time is None:
+            return None, None
+        rows, cols = self.body_time.shape
+        hits = 0
+        for p in tr:
+            r, k = min(rows - 1, int(p[1]) // CELL), min(cols - 1, int(p[0]) // CELL)
+            later = (
+                abs(self.body_time[r, k] - p[3]) <= MEMORY
+                and self.body_level[r, k] < CONSTANT
+            )
+            hits += bool((len(p) > 7 and p[7]) or later)
+        x, y = tr[-1][:2]
+        r, k = min(rows - 1, int(y) // CELL), min(cols - 1, int(x) // CELL)
+        zone = float(self.body_level[max(0, r - 1) : r + 2, max(0, k - 1) : k + 2].max())
+        return hits / len(tr), zone
+
     def events(self, tracks):
         c = self.cfg
         results = []
         for tr in tracks:
             if len(tr) < c.persistence:
+                continue
+            body, zone = self.body(tr) if c.body and self.modern else (None, None)
+            if body is not None and body >= BODY:
                 continue
             span = max(distance(p, tr[0]) for p in tr)
             length = sum(distance(a, b) for a, b in zip(tr, tr[1:]))
@@ -525,6 +647,8 @@ class Detector:
                     contraste=peak,
                     duracao=round(tr[-1][3] - tr[0][3], 3),
                 )
+            if body is not None:
+                event.update(corpo=round(body, 3), zona_corpo=round(zone, 3))
             results.append(event)
         return results
 
@@ -539,6 +663,10 @@ class Detector:
             extra["noise"] = self.noise
         if self.activity is not None:
             extra["activity"] = self.activity
+        if self.body_time is not None:
+            extra["body_time"] = self.body_time
+            extra["body_level"] = self.body_level
+            extra["body_clock"] = np.array(self.body_clock)
         return extra
 
     def restore(self, extra):
@@ -547,3 +675,6 @@ class Detector:
         self.typical = float(extra.get("typical", 0.0))
         self.noise = extra["noise"].copy() if "noise" in extra else None
         self.activity = extra["activity"].copy() if "activity" in extra else None
+        self.body_time = extra["body_time"].copy() if "body_time" in extra else None
+        self.body_level = extra["body_level"].copy() if "body_level" in extra else None
+        self.body_clock = float(extra["body_clock"]) if "body_clock" in extra else None

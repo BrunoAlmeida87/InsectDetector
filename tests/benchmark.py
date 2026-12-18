@@ -3,7 +3,9 @@
 Execute ``python -m tests.benchmark`` para comparar configurações. A cena imita
 problemas comuns das gravações noturnas: granulado do sensor, compressão H.264
 com quadros-chave, vegetação balançando, pixels que piscam, relógio sobreposto e
-mudança brusca de exposição. Os insetos têm trajetórias conhecidas. O resultado
+mudança brusca de exposição. A cena "berço" acrescenta uma criança dormindo:
+braço e mão que se mexem em surtos, dedos que mexem sozinhos e um cobertor que
+tremula com o ventilador. Os insetos têm trajetórias conhecidas. O resultado
 é só um indicativo: valide sempre com trechos reais revisados.
 """
 
@@ -38,7 +40,46 @@ def insects(count):
     ][: max(0, count)]
 
 
-def render(path, seed=11, frames=840, gop=30, crf=27, grain=3.2, hot=35, wind=1.0):
+# Surtos de movimento da criança: (início, fim, tipo). "mao": mão e dedos se
+# mexem; "dedos": só os dedos, com a mão parada; "braco": o braço todo muda de
+# posição.
+BOUTS = [
+    (60, 90, "mao"), (150, 175, "dedos"), (300, 330, "mao"), (460, 490, "dedos"),
+    (540, 560, "braco"), (640, 665, "mao"), (720, 745, "dedos"),
+]
+
+
+def blob(xx, yy, x, y, ax, ay):
+    """Mancha elíptica de borda suave (pele no infravermelho)."""
+    r = ((xx - x) / ax) ** 2 + ((yy - y) / ay) ** 2
+    return np.exp(-(r**2))
+
+
+def child(i, xx, yy):
+    """Brilho somado pelo braço, pela mão e pelos dedos no quadro i."""
+    hx, hy, arm, wiggle = 150.0, 205.0, 0.0, 0.0
+    for a, b, kind in BOUTS:
+        if a <= i < b:
+            s = i - a
+            if kind == "mao":
+                hx += 6 * sin(s * 0.25)
+                hy += 3 * sin(s * 0.18)
+                wiggle = 1.0
+            elif kind == "dedos":
+                wiggle = 1.0
+            else:
+                arm = 12 * sin(s * 0.15)
+    hx, hy = hx + arm, hy + 0.5 * arm
+    light = 50 * blob(xx, yy, hx - 45 + 0.6 * arm, hy + 12, 38, 10)
+    light += 55 * blob(xx, yy, hx, hy, 16, 11)
+    for k in range(4):
+        dy = 3 * sin(i * 0.9 + k * 1.3) * wiggle
+        light += 50 * blob(xx, yy, hx + 14 + 3 * k, hy - 10 + k * 3 + dy, 2.2, 1.6)
+    return light
+
+
+def render(path, seed=11, frames=840, gop=30, crf=27, grain=3.2, hot=35, wind=1.0,
+           baby=False):
     rng = np.random.default_rng(seed)
     # Parede e chão com textura suave, típica do infravermelho noturno.
     base = cv.GaussianBlur(rng.normal(0, 1, (H, W)).astype(np.float32), (0, 0), 25)
@@ -49,6 +90,11 @@ def render(path, seed=11, frames=840, gop=30, crf=27, grain=3.2, hot=35, wind=1.
     leaves = cv.GaussianBlur(rng.normal(0, 1, (H + 20, 260)).astype(np.float32), (0, 0), 1.6)
     leaves = 70 + 55 * np.tanh(leaves * 3)
     hot = rng.integers(0, [W, H], (hot, 2))
+    # Cobertor com dobras sob a mão da criança.
+    # Gerador próprio: as demais cenas continuam idênticas às do comparativo anterior.
+    cloth_rng = np.random.default_rng(seed + 1000)
+    blanket = cv.GaussianBlur(cloth_rng.normal(0, 1, (70, 200)).astype(np.float32), (0, 0), 2.5)
+    blanket = 28 * np.tanh(blanket * 4)
     truth = insects(6)
     with av.open(str(path), "w") as out:
         st = out.add_stream("libx264", rate=FPS)
@@ -66,6 +112,14 @@ def render(path, seed=11, frames=840, gop=30, crf=27, grain=3.2, hot=35, wind=1.
             # Exposição automática muda de repente.
             if i >= 500:
                 img += 12
+            if baby:
+                # O ventilador oscila: metade do tempo o tecido tremula.
+                on = sin(i * 2 * 3.14159 / 150) > 0
+                shift = 0.7 * sin(i * 1.3) if on else 0.0
+                m = np.float32([[1, 0, shift], [0, 1, 0.4 * shift]])
+                cloth = cv.warpAffine(blanket, m, (200, 70), borderMode=cv.BORDER_REFLECT)
+                img[220:270, 40:220] += cloth[10:60, 10:190]
+                img += child(i, xx, yy)
             for k, (a, b, pos, radius, bright) in enumerate(truth):
                 if a <= i < b:
                     x, y = pos(i)
@@ -130,6 +184,7 @@ SCENES = {
     "base": dict(seed=11),
     "granulado forte": dict(seed=5, grain=5.5, hot=70, crf=30),
     "vento forte": dict(seed=23, wind=1.8, gop=15),
+    "berço": dict(seed=31, baby=True),
 }
 
 
@@ -146,6 +201,7 @@ def main(names=None):
     configs = {"Padrão antigo": Settings.legacy(gpu=False)}
     for name, values in PRESETS.items():
         configs[name] = replace(Settings(gpu=False), **values)
+    configs["Equilibrado sem memória"] = replace(Settings(gpu=False), body=False)
     with TemporaryDirectory() as tmp:
         scenes = []
         for name, options in SCENES.items():

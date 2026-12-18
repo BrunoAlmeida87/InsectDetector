@@ -63,19 +63,23 @@ Nas gravações noturnas a maior parte dos alertas falsos vem de regiões que os
 
 - **Limiar adaptativo ao ruído local.** O quadro é dividido em blocos de 8 × 8 pixels e o programa mede quanto cada bloco varia sozinho entre quadros. Onde a imagem oscila muito, como na vegetação, o contraste exigido sobe; nas paredes paradas continua baixo. A medida sobe rápido numa rajada de vento e desce devagar.
 - **Áreas com movimento constante.** Células de 16 × 16 pixels que têm candidatos em mais de 30% dos quadros recentes não iniciam trajetórias. Assim pixels quentes, reflexos e folhas deixam de gerar ocorrências; algo que entra nessa área já sendo seguido continua sendo seguido.
+- **Memória de movimento grande.** Quando algo com mais pixels em movimento que o maior inseto permitido (**Área máx.**) se mexe, como uma pessoa, uma criança no berço, uma mão, uma roupa ou um cobertor ao vento do ventilador, a área dele e uma margem de 16 pixels ficam marcadas por 1,5 s. Ali nenhuma trajetória nova começa, e uma trajetória que passe mais da metade do tempo a até 1,5 s de um movimento grande no mesmo lugar, antes ou depois, é descartada. Assim dedos e dobras de tecido que se mexem junto com o corpo não viram ocorrências. Para perceber movimentos lentos de borda suave, essa medida compara o quadro e o fundo suavizados, com limiar menor que o dos insetos. Onde o movimento grande é quase contínuo (vegetação, cortina sempre balançando: mais de 60% do tempo recente, numa média de cerca de 12 s), a memória deixa de valer, e quem cuida dessas áreas são os dois filtros anteriores; sem isso, um inseto que passasse na frente das folhas nunca seria detectado. O custo é que um inseto que passe exatamente onde e quando a pessoa se mexe também é ignorado. A opção **Ignorar movimento junto a objetos grandes** liga ou desliga a memória. Ela não reconhece pessoas: só mede o tamanho do que se move.
 - **Fundo seletivo.** O fundo não é atualizado onde há movimento. Um inseto lento não é absorvido enquanto anda, e um borrão parado é incorporado em segundos.
 - **Picos de candidatos.** Num quadro com muito mais candidatos do que o normal da cena (quadro-chave, flash), as trajetórias existentes continuam, mas nenhuma nova começa. Uma troca dia/noite que dure mais de 30 quadros recomeça o fundo.
 - **Associação pela velocidade da própria trajetória.** O ponto seguinte precisa estar perto da posição prevista, com folga proporcional à velocidade recente. Algo parado não salta dezenas de pixels. Falhas de até meio segundo não dividem a trajetória.
 - **Validação da trajetória.** Para virar ocorrência, a trajetória precisa ter deslocamento líquido mínimo e coerência mínima (deslocamento sobre percurso em janelas de 8 observações, o que aceita voos curvos e rejeita tremores). O alvo precisa ter sido visto em ao menos 40% dos quadros, nenhum salto pode responder sozinho por mais da metade do percurso, e a trajetória não pode ficar parada a maior parte do tempo dando saltos entre posições fixas. Trajetórias paradas por 15 observações são encerradas.
 
-Comparativo em três cenas noturnas sintéticas com gabarito (`python -m tests.benchmark`): textura de parede, folhas ao vento, granulado, compressão H.264, pixels quentes, relógio e mudança de exposição, com seis insetos de tipos diferentes em cada cena, um minuto por cena.
+Comparativo em quatro cenas noturnas sintéticas com gabarito (`python -m tests.benchmark`): textura de parede, folhas ao vento, granulado, compressão H.264, pixels quentes, relógio e mudança de exposição, com seis insetos de tipos diferentes em cada cena, um minuto por cena. A quarta cena, **berço**, acrescenta uma criança dormindo: braço e mão que se mexem em surtos, dedos que mexem sozinhos com a mão parada e um cobertor que tremula com o ventilador.
 
-| Configuração | Falsos alertas (3 min) | Insetos encontrados |
-| --- | --- | --- |
-| Versão anterior | 7.272 | 12 de 18 |
-| Equilibrado | 1 | 16 de 18 |
-| Menos falsos alertas | 0 | 11 de 18 |
-| Alvos fracos | 22 | 17 de 18 |
+| Configuração | Falsos alertas (4 min) | Só na cena do berço | Insetos encontrados |
+| --- | --- | --- | --- |
+| Versão inicial | 9.695 | 2.423 | 16 de 24 |
+| Equilibrado sem a memória de movimento grande | 6 | 5 | 22 de 24 |
+| Equilibrado | 1 | 0 | 22 de 24 |
+| Menos falsos alertas | 0 | 0 | 16 de 24 |
+| Alvos fracos | 26 | 2 | 23 de 24 |
+
+Nas três primeiras cenas os números do Equilibrado e do Menos falsos alertas não mudaram com a memória de movimento grande. Sem ela, o Alvos fracos tinha 37 falsos alertas (15 no berço) e os mesmos insetos encontrados. Em vídeo 2K a memória acrescenta cerca de 15% ao tempo de análise.
 
 Os números servem para comparar versões. Cenas reais têm outros ruídos: confirme com trechos revisados da sua câmera.
 
@@ -86,7 +90,7 @@ Os números servem para comparar versões. Cenas reais têm outros ruídos: conf
 - **Vel. máx.** limita a associação entre observações. **Persistência** é o número mínimo de observações.
 - **Deslocamento mín.** é a distância líquida percorrida, em pixels. **Coerência mín.** é a continuidade do movimento, de 0 a 100%.
 - Deixe diferença e subtração de fundo ligadas. Desligar o fluxo óptico economiza processamento. **Ignorar relógio** exclui os primeiros 40% da largura e 8% da altura; **Ignorar margens** exclui 5% de cada borda.
-- A pontuação de 0 a 100 combina observações, deslocamento, contraste e coerência. Não é probabilidade. A categoria usa velocidade, área, contraste e irregularidade; o limite entre voo e caminhada é relativo à largura do quadro. Movimentos grandes são filtrados, sem identificação de pessoas.
+- A pontuação de 0 a 100 combina observações, deslocamento, contraste e coerência. Não é probabilidade. A categoria usa velocidade, área, contraste e irregularidade; o limite entre voo e caminhada é relativo à largura do quadro. Movimentos grandes são filtrados pela memória de movimento grande, sem identificação de pessoas.
 
 Para limitar o custo, há limites de 300 candidatos por quadro e 400 trajetórias simultâneas. Trajetórias são encerradas no limite de 1.800 observações e na troca de arquivo. A câmera deve permanecer fixa.
 
@@ -99,7 +103,7 @@ As marcações **Confirmar (V)** e **Falso positivo (F)** ensinam o programa a r
 3. Novas análises calculam a **probabilidade** de cada ocorrência (coluna *Prob. modelo*). Com **Corte do modelo** acima de zero, as ocorrências abaixo do corte ficam como **Filtradas**: continuam salvas e visíveis em *Mostrar → Filtradas pelo modelo*, mas não aparecem na lista principal e não geram imagens nem clipes, o que também economiza tempo e disco.
 4. **Reavaliar com modelo** aplica o modelo atual e o corte a uma análise já feita. Marcações feitas por você nunca mudam.
 
-O modelo é uma regressão logística sobre medidas da trajetória: duração, deslocamento, coerência, paradas, regularidade dos passos, curvas, velocidade, área, contraste e erro de previsão. Ele fica em `modelo.json` na pasta do aplicativo, e cada análise guarda a cópia com que foi criada. Treine de novo depois de revisar mais ocorrências.
+O modelo é uma regressão logística sobre medidas da trajetória: duração, deslocamento, coerência, paradas, regularidade dos passos, curvas, velocidade, área, contraste, erro de previsão e proximidade de movimento grande (quanto da trajetória ficou junto a um movimento grande e com que frequência aquele lugar tem movimento grande, como o berço). Um modelo treinado antes dessas duas medidas continua funcionando sem elas; treine de novo para aproveitá-las. Ele fica em `modelo.json` na pasta do aplicativo, e cada análise guarda a cópia com que foi criada. Treine de novo depois de revisar mais ocorrências.
 
 ## Armazenamento e retomada
 
@@ -126,7 +130,7 @@ No Windows, após instalar, execute no terminal da pasta do projeto
 
 O primeiro comando cria uma gravação em `.amostras` com pontos, voo irregular, rastejamento, poeira, ruído, iluminação variável e um retângulo grande. O segundo executa os testes automatizados, inclusive a janela Qt em modo offscreen. O segundo inclui processamento paralelo, retomada de análises antigas, modelo de triagem e uma cena noturna com falsos alertas. O último é opcional e gera um vídeo estático temporário de 12 h a 15 FPS, 64 × 48. Verifica ordem e contagem dos 648 mil quadros e ausência de eventos.
 
-Para comparar configurações de detecção, execute `.venv\Scripts\python -m tests.benchmark`. O script gera três cenas noturnas com gabarito e imprime falsos alertas e insetos encontrados de cada perfil; passe parte do nome para rodar só alguns, por exemplo `-m tests.benchmark Equilibrado`.
+Para comparar configurações de detecção, execute `.venv\Scripts\python -m tests.benchmark`. O script gera quatro cenas noturnas com gabarito e imprime falsos alertas e insetos encontrados de cada perfil; passe parte do nome para rodar só alguns, por exemplo `-m tests.benchmark Equilibrado`.
 
 Em Linux com Python 3.12, use `python -m venv .venv`, `.venv/bin/python -m pip install -r requirements.txt` e `.venv/bin/python -m unittest discover -v`. Em uma sessão gráfica, execute `.venv/bin/python main.py`.
 
