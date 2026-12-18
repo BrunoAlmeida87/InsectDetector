@@ -37,12 +37,29 @@ class Cancelled(Exception):
     pass
 
 
+# Episódios de movimento grande, separados das ocorrências de insetos: as
+# marcações feitas neles não entram no treino do modelo.
+EPISODES = """
+CREATE TABLE IF NOT EXISTS episodes(id INTEGER PRIMARY KEY, stamp TEXT, data TEXT,
+  status TEXT DEFAULT 'Pendente', media INTEGER DEFAULT 0);
+CREATE INDEX IF NOT EXISTS episode_chronology ON episodes(stamp);
+"""
+
+
 def connect(folder):
     db = sqlite3.connect(folder / "sessao.db", timeout=60)
     # WAL permite leitura pela interface durante a gravação e vários
     # processos gravando em transações curtas.
     db.execute("PRAGMA journal_mode=WAL")
     db.execute("PRAGMA synchronous=NORMAL")
+    if not db.execute(
+        "SELECT 1 FROM sqlite_master WHERE name='episodes'"
+    ).fetchone() and db.execute(
+        "SELECT 1 FROM sqlite_master WHERE name='events'"
+    ).fetchone():
+        # Sessões anteriores aos episódios de movimento ganham a tabela vazia.
+        with db:
+            db.executescript(EPISODES)
     return db
 
 
@@ -81,7 +98,7 @@ def create(folder, videos, cfg, begin, end, model=None):
         CREATE TABLE events(id INTEGER PRIMARY KEY, stamp TEXT, data TEXT,
           status TEXT DEFAULT 'Pendente', media INTEGER DEFAULT 0);
         CREATE INDEX chronology ON events(stamp);
-        """)
+        """ + EPISODES)
         db.execute(
             "INSERT INTO settings VALUES(?,?,?)",
             (json.dumps(asdict(cfg)), begin.isoformat(), end.isoformat()),
@@ -146,6 +163,20 @@ def save(db, video, events, model=None, cutoff=0):
         db.execute(
             "INSERT INTO events(stamp,data,status) VALUES(?,?,?)",
             (e["horario"], json.dumps(e), status),
+        )
+
+
+def save_episodes(db, video, episodes):
+    for e in episodes:
+        e["arquivo"] = video.path
+        e["origem_horario"] = video.source
+        start = video.date + timedelta(seconds=e["inicio"])
+        e["horario"] = start.isoformat(" ", "milliseconds")
+        e["horario_fim"] = (video.date + timedelta(seconds=e["fim"])).isoformat(
+            " ", "milliseconds"
+        )
+        db.execute(
+            "INSERT INTO episodes(stamp,data) VALUES(?,?)", (e["horario"], json.dumps(e))
         )
 
 
@@ -214,22 +245,29 @@ def scan(db, n, v, cfg, a, b, check, progress, model=None):
     resume = restore(db, n, det)
     processed = resume
     pending = []
+    episodes = []
     stamp = time.monotonic()
     last = -1
     cutoff = cfg.model_cutoff
 
     def commit(index):
+        episodes.extend(det.take_episodes())
         with db:
             save(db, v, pending, model, cutoff)
+            save_episodes(db, v, episodes)
             store(db, n, det, index)
         pending.clear()
+        episodes.clear()
 
     def finish(error):
+        episodes.extend(det.take_episodes())
         with db:
             save(db, v, pending, model, cutoff)
+            save_episodes(db, v, episodes)
             db.execute("DELETE FROM checkpoint WHERE file=?", (n,))
             db.execute("UPDATE files SET done=1,error=? WHERE rowid=?", (error, n))
         pending.clear()
+        episodes.clear()
 
     try:
         for i, t, frame in decode(v, gpu=cfg.gpu):
@@ -429,9 +467,12 @@ def run(folder, check=lambda: None, update=lambda fraction, message: None, pause
         filtered = db.execute(
             "SELECT count(*) FROM events WHERE status=?", (learning.FILTERED,)
         ).fetchone()[0]
+        moves = db.execute("SELECT count(*) FROM episodes").fetchone()[0]
         message = f"Concluído • {failures} arquivo(s) com erro • clipes sob demanda"
         if filtered:
             message += f" • {filtered} filtrada(s) pelo modelo"
+        if moves:
+            message += f" • {moves} episódio(s) de movimento"
         update(1, message)
     finally:
         db.close()

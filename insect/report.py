@@ -13,10 +13,15 @@ from .video import decode, preview
 
 
 def clip_segments(event, videos):
-    """Trechos efetivamente usados no clipe, inclusive vídeos adjacentes."""
+    """Trechos efetivamente usados no clipe, inclusive vídeos adjacentes.
+
+    Ocorrências usam 5 s de cada lado; episódios de movimento trazem em "antes" e
+    "depois" o contexto que cobre o episódio inteiro.
+    """
     video = videos[event["arquivo"]]
     center = video.date + timedelta(seconds=event["segundos"])
-    begin, end = center - timedelta(seconds=5), center + timedelta(seconds=5)
+    begin = center - timedelta(seconds=event.get("antes", 5))
+    end = center + timedelta(seconds=event.get("depois", 5))
     ranges = []
     for v in videos.values():
         a, b = max(begin, v.date), min(end, v.end)
@@ -95,11 +100,32 @@ def evidence(folder, key, event, videos, check):
     return names
 
 
-def records(db):
+def records(db, table="events"):
     for key, payload, status in db.execute(
-        "SELECT id,data,status FROM events ORDER BY stamp,id"
+        f"SELECT id,data,status FROM {table} ORDER BY stamp,id"
     ):
         yield dict(id=key, **json.loads(payload), revisao=status)
+
+
+EPISODE_COLUMNS = [
+    "id",
+    "horario",
+    "horario_fim",
+    "duracao",
+    "origem_horario",
+    "arquivo",
+    "frame",
+    "segundos",
+    "x",
+    "y",
+    "caixa",
+    "area",
+    "quadros",
+    "revisao",
+    "original",
+    "ampliada",
+    "clipe",
+]
 
 
 def export(db, folder):
@@ -180,3 +206,10 @@ def export(db, folder):
                 + "</article>"
             )
         j.write("]")
+    with (folder / "episodios.csv").open("w", encoding="utf-8-sig", newline="") as f:
+        writer = csv.DictWriter(
+            f, fieldnames=EPISODE_COLUMNS, delimiter=";", extrasaction="ignore"
+        )
+        writer.writeheader()
+        for r in records(db, "episodes"):
+            writer.writerow(r)

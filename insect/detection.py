@@ -1,5 +1,6 @@
 """Detecção em pixels nativos. Categorias descrevem movimento, não espécie."""
 
+import json
 from dataclasses import dataclass, fields
 from math import hypot, log
 
@@ -49,6 +50,19 @@ SOFT = 6
 # passe na frente das folhas nunca seria detectado.
 CONSTANT = 0.6
 TAU = 12.0
+# Episódios de movimento: períodos em que algo grande se mexeu fora das áreas de
+# movimento contínuo (uma criança que se vira, mexe a mão ou o pé). Terminam
+# após GAP_EPISODE segundos sem movimento grande, são cortados em LONG_EPISODE
+# segundos e precisam de ao menos FEW_EPISODE quadros com movimento.
+GAP_EPISODE = 2.0
+LONG_EPISODE = 60.0
+FEW_EPISODE = 3
+# Segundos iniciais de cada arquivo sem episódios: o programa ainda está
+# aprendendo quais áreas se mexem sempre.
+LEARN_EPISODE = 2.0
+# Segundos de contexto no clipe antes e depois do episódio, e o máximo de cada lado.
+CONTEXT = 2.0
+SIDE = 20.0
 
 # Valores padrão da primeira versão, usados no comparativo e para completar
 # sessões antigas: uma análise salva retoma exatamente com o comportamento
@@ -208,6 +222,11 @@ class Detector:
         self.body_time = None
         self.body_level = None
         self.body_clock = None
+        # Episódio de movimento em andamento e os já encerrados, ainda não lidos.
+        self.episode = None
+        self.closed = []
+        self.body_start = None
+        self.large = self.core = None
         self.unstable = 0
         self.seen = 0
         self.typical = 0.0
@@ -365,6 +384,7 @@ class Detector:
             self.body_time = np.full((rows, cols), -1e9)
             self.body_level = np.zeros((rows, cols), np.float32)
         self.large = np.zeros((rows, cols), np.uint8)
+        self.core = self.large
         if cv.countNonZero(mask) > self.cfg.maximum:
             padded = cv.copyMakeBorder(
                 mask, 0, rows * CELL - h, 0, cols * CELL - w, cv.BORDER_CONSTANT, value=0
@@ -380,9 +400,8 @@ class Detector:
                 big = np.flatnonzero(total > self.cfg.maximum)
                 big = big[big > 0]
                 if len(big):
-                    self.large = cv.dilate(
-                        np.isin(labels, big).astype(np.uint8), np.ones((3, 3), np.uint8)
-                    )
+                    self.core = np.isin(labels, big).astype(np.uint8)
+                    self.large = cv.dilate(self.core, np.ones((3, 3), np.uint8))
 
     def update_background(self, gray, mask, rate):
         """Atualiza o fundo só onde não há movimento, devagar onde há.
@@ -459,10 +478,21 @@ class Detector:
             self.body_time[self.large > 0] = t
             elapsed = t - self.body_clock if self.body_clock is not None else 0.0
             self.body_clock = t
-            rate = 1 - np.exp(-max(0.0, elapsed) / TAU)
+            if self.body_start is None:
+                self.body_start = t
+            age = t - self.body_start
+            # No começo vale a média de todo o tempo visto, para aprender em poucos
+            # segundos quais áreas se mexem sempre; depois, a média dos últimos ~TAU s.
+            rate = max(1 - np.exp(-max(0.0, elapsed) / TAU), elapsed / age if age > 0 else 1.0)
             recent = self.body_time >= t - MEMORY
             self.body_level += np.float32(rate) * (recent - self.body_level)
             near = recent & (self.body_level < CONSTANT)
+            # Episódios usam só a área que se mexeu, longe das que se mexem sempre.
+            constant = cv.dilate(
+                (self.body_level >= CONSTANT).astype(np.uint8), np.ones((3, 3), np.uint8)
+            )
+            if t - self.body_start >= LEARN_EPISODE or self.episode is not None:
+                self.track_episode((self.core > 0) & (constant == 0), i, t)
         # Quadro com candidatos demais (quadro-chave, chuva, granulado forte):
         # prolonga trajetórias existentes, mas não inicia novas.
         # Pico súbito de candidatos (quadro-chave, flash, chuva): prolonga as
@@ -545,7 +575,77 @@ class Detector:
     def flush(self):
         """Encerra as trajetórias abertas, por exemplo no fim do arquivo."""
         done, self.tracks = self.tracks, []
+        self.close_episode()
         return self.events(done)
+
+    def track_episode(self, active, i, t):
+        """Agrupa os quadros com movimento grande em episódios."""
+        ep = self.episode
+        if ep is not None and t - ep["fim"] > GAP_EPISODE:
+            self.close_episode()
+            ep = None
+        if not active.any():
+            return
+        rows, cols = np.nonzero(active)
+        h, w = self.previous.shape
+        box = [
+            int(cols.min()) * CELL,
+            int(rows.min()) * CELL,
+            min(w, (int(cols.max()) + 1) * CELL),
+            min(h, (int(rows.max()) + 1) * CELL),
+        ]
+        cells = int(active.sum())
+        if ep is None:
+            ep = self.episode = dict(
+                inicio=t, fim=t, caixa=box, pico=0, frame=i, segundos=t, quadros=0
+            )
+        ep["fim"] = t
+        ep["quadros"] += 1
+        ep["caixa"] = [
+            min(ep["caixa"][0], box[0]),
+            min(ep["caixa"][1], box[1]),
+            max(ep["caixa"][2], box[2]),
+            max(ep["caixa"][3], box[3]),
+        ]
+        if cells > ep["pico"]:
+            ep.update(pico=cells, frame=i, segundos=t)
+        if t - ep["inicio"] >= LONG_EPISODE:
+            self.close_episode()
+
+    def close_episode(self):
+        ep, self.episode = self.episode, None
+        if ep is None or ep["quadros"] < FEW_EPISODE:
+            return
+        ox, oy = self.offset
+        x0, y0, x1, y1 = ep["caixa"]
+        x0, x1, y0, y1 = x0 + ox, x1 + ox, y0 + oy, y1 + oy
+        cx, cy = (x0 + x1) // 2, (y0 + y1) // 2
+        t = ep["segundos"]
+        self.closed.append(
+            dict(
+                frame=ep["frame"],
+                segundos=t,
+                inicio=ep["inicio"],
+                fim=ep["fim"],
+                duracao=round(ep["fim"] - ep["inicio"], 2),
+                x=cx,
+                y=cy,
+                caixa=[x0, y0, x1, y1],
+                area=ep["pico"] * CELL * CELL,
+                quadros=ep["quadros"],
+                categoria="Episódio de movimento",
+                # Um ponto no centro: o clipe amplia e acompanha essa região.
+                trajetoria=[[ep["frame"], cx, cy]],
+                # Contexto do clipe em volta do quadro de maior movimento.
+                antes=round(min(SIDE, t - ep["inicio"] + CONTEXT), 2),
+                depois=round(min(SIDE, ep["fim"] - t + CONTEXT), 2),
+            )
+        )
+
+    def take_episodes(self):
+        """Episódios encerrados desde a última leitura."""
+        closed, self.closed = self.closed, []
+        return closed
 
     def body(self, tr):
         """Fração da trajetória a até MEMORY s de movimento grande no mesmo lugar.
@@ -667,6 +767,10 @@ class Detector:
             extra["body_time"] = self.body_time
             extra["body_level"] = self.body_level
             extra["body_clock"] = np.array(self.body_clock)
+        if self.episode is not None:
+            extra["episode"] = np.array(json.dumps(self.episode))
+        if self.body_start is not None:
+            extra["body_start"] = np.array(self.body_start)
         return extra
 
     def restore(self, extra):
@@ -678,3 +782,5 @@ class Detector:
         self.body_time = extra["body_time"].copy() if "body_time" in extra else None
         self.body_level = extra["body_level"].copy() if "body_level" in extra else None
         self.body_clock = float(extra["body_clock"]) if "body_clock" in extra else None
+        self.episode = json.loads(str(extra["episode"])) if "episode" in extra else None
+        self.body_start = float(extra["body_start"]) if "body_start" in extra else None

@@ -17,6 +17,17 @@ from tests import benchmark
 from tests.synthetic import generate
 
 
+def episode_rows(folder):
+    db = session.connect(folder)
+    try:
+        return sorted(
+            (r["horario"], r["horario_fim"], tuple(r["caixa"]), r["quadros"], r["arquivo"])
+            for r in report.records(db, "episodes")
+        )
+    finally:
+        db.close()
+
+
 def rows(folder):
     db = session.connect(folder)
     try:
@@ -87,6 +98,39 @@ class FalseAlerts(Base):
         self.assertGreater(d.body_level[120 // 16, 230 // 16], 0.6)
         self.assertLess(d.body_level[120 // 16, 75 // 16], 0.6)
 
+    def test_motion_episodes(self):
+        """Cada surto de movimento da criança vira um episódio; folhas não."""
+        from tests.benchmark import BOUTS
+
+        def episodes(path):
+            d = Detector(Settings(gpu=False))
+            found = []
+            for i, t, frame in video.decode(video.probe(path)):
+                d.step(session.grayscale(frame), i, t)
+                found += d.take_episodes()
+            d.flush()
+            return found + d.take_episodes()
+
+        crib = self.root / "20260101_230000.mp4"
+        benchmark.render(crib, frames=700, seed=31, baby=True)
+        found = episodes(crib)
+        # Surtos com mão ou braço; os de "dedos" mexem pouco para serem grandes.
+        bouts = [(a / 15, b / 15) for a, b, kind in BOUTS if kind != "dedos" and b <= 700]
+        self.assertEqual(len(found), len(bouts))
+        for (a, b), e in zip(bouts, found):
+            self.assertLess(abs(e["inicio"] - a), 1.0)
+            self.assertLess(abs(e["fim"] - b), 1.0)
+            # A caixa cobre a mão da criança (x≈150, y≈205 na cena).
+            x0, y0, x1, y1 = e["caixa"]
+            self.assertTrue(x0 <= 150 <= x1 and y0 <= 205 <= y1)
+            # O clipe cobre o episódio inteiro, com folga.
+            self.assertLessEqual(e["segundos"] - e["antes"], e["inicio"] - 1.9)
+            self.assertGreaterEqual(e["segundos"] + e["depois"], e["fim"] + 1.9)
+
+        leaves = self.root / "20260101_230100.mp4"
+        benchmark.render(leaves, frames=450, seed=23, wind=1.8, gop=15)
+        self.assertEqual(episodes(leaves), [])
+
     def test_static_hot_pixel_and_jitter(self):
         """Pixel quente piscando e tremor no lugar não viram ocorrência."""
         rng = np.random.default_rng(3)
@@ -127,14 +171,17 @@ class Sessions(Base):
     def test_parallel_matches_sequential_and_resumes(self):
         vs = self.videos()
         begin, end = min(v.date for v in vs), max(v.end for v in vs)
-        results = {}
+        results, moves = {}, {}
         for workers in (1, 3):
             folder = self.root / f"w{workers}"
             session.create(folder, vs, Settings(gpu=False, workers=workers), begin, end)
             session.run(folder)
             results[workers] = rows(folder)
+            moves[workers] = episode_rows(folder)
         self.assertTrue(results[1])
         self.assertEqual(results[1], results[3])
+        self.assertTrue(moves[1])  # o retângulo que atravessa o vídeo "mixed"
+        self.assertEqual(moves[1], moves[3])
 
         folder = self.root / "cancel"
         session.create(folder, vs, Settings(gpu=False, workers=3), begin, end)
@@ -152,6 +199,7 @@ class Sessions(Base):
         db.close()
         session.run(folder)
         self.assertEqual(rows(folder), results[1])
+        self.assertEqual(episode_rows(folder), moves[1])
 
     def test_old_session_is_migrated_and_keeps_behavior(self):
         p = self.root / "20260101_235955.mp4"
@@ -182,6 +230,9 @@ class Sessions(Base):
         session.create(reference, [v], Settings.legacy(gpu=False), v.date, v.end)
         session.run(reference)
         self.assertEqual(rows(folder), rows(reference))
+        # Sessão antiga ganha a tabela de episódios, vazia: sem a memória de
+        # movimento grande (desligada no legado) não há episódios.
+        self.assertEqual(episode_rows(folder), [])
 
 
 class Learning(Base):
@@ -291,13 +342,20 @@ class Report(Base):
         e = dict(horario="2026-01-01 00:00:01.000", categoria="c", arquivo="x", frame=1,
                  x=1, y=1, suspeita=1, trajetoria=[], original='a" onerror="alert(1)',
                  ampliada="b.png", clipe="c.mp4", segundos=1)
+        ep = dict(horario="2026-01-01 00:00:02.000", horario_fim="2026-01-01 00:00:05.000",
+                  duracao=3.0, arquivo="x", frame=30, segundos=2, x=5, y=6,
+                  caixa=[1, 2, 9, 10], area=256, quadros=20)
         with db:
             db.execute("INSERT INTO events(stamp,data) VALUES(?,?)", (e["horario"], json.dumps(e)))
+            db.execute("INSERT INTO episodes(stamp,data) VALUES(?,?)", (ep["horario"], json.dumps(ep)))
         report.export(db, folder)
         db.close()
         html = (folder / "relatorio.html").read_text(encoding="utf8")
         self.assertNotIn('" onerror="', html)
         self.assertIn("&quot; onerror=&quot;", html)
+        lines = (folder / "episodios.csv").read_text(encoding="utf-8-sig").splitlines()
+        self.assertTrue(lines[0].startswith("id;horario;horario_fim;duracao"))
+        self.assertIn("2026-01-01 00:00:05.000;3.0", lines[1])
 
 
 class Interface(Base):
@@ -439,6 +497,44 @@ class Interface(Base):
             win.jump(0)
             win.review("Confirmada", advance=True)
             self.assertEqual(win.listing.currentRow(), 1)
+
+            # Lista de episódios de movimento: tabela própria, colunas próprias.
+            db = session.connect(folder)
+            with db:
+                for k in range(3):
+                    ep = dict(horario=f"2026-01-01 00:0{k}:00.000",
+                              horario_fim=f"2026-01-01 00:0{k}:04.500", categoria="Episódio de movimento",
+                              arquivo="x.mp4", frame=k * 900, segundos=k * 60.0, inicio=k * 60.0,
+                              fim=k * 60 + 4.5, duracao=4.5 - k, x=30, y=20, caixa=[10, 10, 50, 30],
+                              area=512 * (k + 1), quadros=40, trajetoria=[[k * 900, 30, 20]],
+                              antes=2.0, depois=4.5)
+                    db.execute("INSERT INTO episodes(stamp,data) VALUES(?,?)",
+                               (ep["horario"], json.dumps(ep)))
+            db.close()
+            win.filter.setCurrentText("Todas")
+            win.source.setCurrentText("Episódios de movimento")
+            self.assertEqual(win.listing.horizontalHeaderItem(2).text(), "Duração")
+            self.assertIn("de 3", win.page_label.text())
+            self.assertEqual(win.listing.item(0, 2).text(), "4.5 s")
+            self.assertEqual(win.listing.item(2, 6).text(), "1536 px²")
+            self.assertFalse(win.train_button.isEnabled())
+            self.assertEqual(win.trace.track[0][1:], [10, 10])  # contorno da área
+            win.order.setCurrentText("Maior área")
+            self.assertEqual(win.listing.item(0, 6).text(), "1536 px²")
+            win.jump(0)
+            win.review("Confirmada")
+            db = session.connect(folder)
+            self.assertEqual(
+                db.execute("SELECT count(*) FROM episodes WHERE status='Confirmada'").fetchone()[0], 1
+            )
+            # Marcações de episódios não mexem nas ocorrências nem no treino.
+            self.assertEqual(
+                db.execute("SELECT count(*) FROM events WHERE status='Confirmada'").fetchone()[0], 1
+            )
+            db.close()
+            win.source.setCurrentText("Ocorrências de insetos")
+            self.assertEqual(win.listing.horizontalHeaderItem(2).text(), "Pontuação heurística")
+            self.assertTrue(win.train_button.isEnabled())
         finally:
             win.close()
 

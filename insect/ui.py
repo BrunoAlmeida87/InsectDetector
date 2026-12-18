@@ -60,6 +60,20 @@ ORDERS = {
     "Maior probabilidade": f"{PROBABILITY} IS NULL,{PROBABILITY} DESC,stamp,id",
     "Maior pontuação": f"{SCORE} DESC,stamp,id",
 }
+# A aba de revisão mostra uma de duas listas, cada uma com sua tabela no banco.
+EVENTS, EPISODES = "Ocorrências de insetos", "Episódios de movimento"
+SOURCES = {EVENTS: "events", EPISODES: "episodes"}
+EPISODE_ORDERS = {
+    "Cronológica": "stamp,id",
+    "Maior duração": "json_extract(data,'$.duracao') DESC,stamp,id",
+    "Maior área": "json_extract(data,'$.area') DESC,stamp,id",
+}
+HEADERS = {
+    EVENTS: ["Horário", "Categoria estimada", "Pontuação heurística", "Quadro",
+             "Posição", "Revisão", "Prob. modelo", "Arquivo"],
+    EPISODES: ["Início", "Tipo", "Duração", "Quadro de pico", "Centro", "Revisão",
+               "Área de pico", "Arquivo"],
+}
 
 
 def button(text, slot):
@@ -487,6 +501,15 @@ class Window(QMainWindow):
             shortcut.setContext(Qt.WidgetWithChildrenShortcut)
             shortcut.activated.connect(lambda step=step: self.step_review(step))
         self.refresh_button = button("Atualizar ocorrências", self.refresh_review)
+        self.source = QComboBox()
+        self.source.addItems(SOURCES)
+        self.source.setToolTip(
+            "Episódios de movimento: cada vez que algo grande se mexeu (por exemplo a "
+            "criança mexendo a mão), numa linha só, com clipe do episódio inteiro. "
+            "Use para procurar insetos pousados, que não se movem sozinhos. "
+            "Marcações nos episódios não entram no treino do modelo."
+        )
+        self.source.currentIndexChanged.connect(self.switch_source)
         self.page_back = button("Página anterior", lambda: self.page_review(-1))
         self.page_next = button("Próxima página", lambda: self.page_review(1))
         self.page_back.setEnabled(False)
@@ -526,8 +549,9 @@ class Window(QMainWindow):
             "Aplica o modelo atual e o corte das opções a esta análise. "
             "Marcações feitas por você não mudam."
         )
-        row(layout, self.refresh_button, QLabel("Mostrar"), self.filter, QLabel("Ordem"),
-            self.order, None, self.train_button, self.reevaluate_button)
+        row(layout, self.refresh_button, QLabel("Lista"), self.source, QLabel("Mostrar"),
+            self.filter, QLabel("Ordem"), self.order, None, self.train_button,
+            self.reevaluate_button)
         row(layout, QLabel("Pontuação de"), self.score_low, QLabel("até"),
             self.score_high, self.mark_all_button, None, self.page_back,
             self.page_label, self.page_next)
@@ -536,18 +560,7 @@ class Window(QMainWindow):
         self.period = QLabel()
         layout.addWidget(self.period)
         layout.addWidget(self.timeline)
-        self.listing = table(
-            [
-                "Horário",
-                "Categoria estimada",
-                "Pontuação heurística",
-                "Quadro",
-                "Posição",
-                "Revisão",
-                "Prob. modelo",
-                "Arquivo",
-            ]
-        )
+        self.listing = table(HEADERS[EVENTS])
         self.listing.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.listing.setToolTip(
             "Ctrl+clique ou Shift+clique seleciona várias; Ctrl+A seleciona a página. "
@@ -1044,18 +1057,41 @@ class Window(QMainWindow):
             self.review_offset = 0
             self.refresh_review()
 
+    @property
+    def table_name(self):
+        return SOURCES[self.source.currentText()]
+
+    @property
+    def episodes(self):
+        return self.source.currentText() == EPISODES
+
+    def switch_source(self, *args):
+        """Alterna entre ocorrências de insetos e episódios de movimento."""
+        episodes = self.episodes
+        self.order.blockSignals(True)
+        self.order.clear()
+        self.order.addItems(EPISODE_ORDERS if episodes else ORDERS)
+        self.order.blockSignals(False)
+        self.listing.setHorizontalHeaderLabels(HEADERS[self.source.currentText()])
+        for widget in (self.score_low, self.score_high, self.train_button,
+                       self.reevaluate_button):
+            widget.setEnabled(not episodes)
+        self.restart_review()
+
     def criteria(self):
         """Condição SQL do filtro de revisão e da faixa de pontuação."""
         where, params = FILTERS[self.filter.currentText()]
         low, high = sorted((self.score_low.value(), self.score_high.value()))
-        if (low, high) != (0, 100):
+        if (low, high) != (0, 100) and not self.episodes:
             where = f"({where}) AND {SCORE} BETWEEN ? AND ?"
             params = (*params, low, high)
         return where, params
 
     def refresh(self, live=False, select=0):
         where, params = self.criteria()
-        order = "id DESC" if live else ORDERS[self.order.currentText()]
+        table_name, episodes = self.table_name, self.episodes
+        orders = EPISODE_ORDERS if episodes else ORDERS
+        order = "id DESC" if live else orders.get(self.order.currentText(), "stamp,id")
         db = session.connect(self.folder)
         try:
             if live:
@@ -1065,10 +1101,11 @@ class Window(QMainWindow):
             filtered = db.execute(
                 "SELECT count(*) FROM events WHERE status=?", (learning.FILTERED,)
             ).fetchone()[0]
+            moves = db.execute("SELECT count(*) FROM episodes").fetchone()[0]
             # A lista completa (só id e horário) alimenta a linha do tempo da
             # análise inteira; os detalhes são lidos só para a página visível.
             ordered_ids = db.execute(
-                f"SELECT id,stamp FROM events WHERE {where} ORDER BY {order}", params
+                f"SELECT id,stamp FROM {table_name} WHERE {where} ORDER BY {order}", params
             ).fetchall()
             total = len(ordered_ids)
             self.review_offset = min(
@@ -1077,11 +1114,13 @@ class Window(QMainWindow):
                 if total else 0,
             )
             # Keep trajectories on disk until a row is selected.
+            measure = "duracao" if episodes else "suspeita"
+            extra = "json_extract(data,'$.area')" if episodes else PROBABILITY
             self.events = db.execute(
                 f"""SELECT id,stamp,json_extract(data,'$.categoria'),
-                json_extract(data,'$.suspeita'),json_extract(data,'$.frame'),
+                json_extract(data,'$.{measure}'),json_extract(data,'$.frame'),
                 json_extract(data,'$.x'),json_extract(data,'$.y'),status,
-                json_extract(data,'$.arquivo'),{PROBABILITY} FROM events
+                json_extract(data,'$.arquivo'),{extra} FROM {table_name}
                 WHERE {where} ORDER BY {order} LIMIT ? OFFSET ?""",
                 (*params, self.review_page_size, self.review_offset),
             ).fetchall()
@@ -1117,7 +1156,9 @@ class Window(QMainWindow):
         self.timeline.page = (self.review_offset, last)
         self.timeline.update()
         self.count.setText(
-            f"{everything} ocorrências" + (f" • {filtered} filtradas" if filtered else "")
+            f"{everything} ocorrências"
+            + (f" • {filtered} filtradas" if filtered else "")
+            + (f" • {moves} episódios" if moves else "")
         )
         self.listing.blockSignals(True)
         self.listing.setRowCount(0)
@@ -1131,11 +1172,12 @@ class Window(QMainWindow):
                 [
                     stamp,
                     label,
-                    f"{score}/100",
+                    f"{score:.1f} s" if episodes else f"{score}/100",
                     i,
                     f"{x}, {y}",
                     status,
-                    "—" if chance is None else f"{chance}%",
+                    f"{chance} px²" if episodes
+                    else "—" if chance is None else f"{chance}%",
                     Path(path).name,
                 ],
             )
@@ -1224,7 +1266,7 @@ class Window(QMainWindow):
         db = session.connect(self.folder)
         try:
             data = db.execute(
-                "SELECT data FROM events WHERE id=?", (self.events[row_id][0],)
+                f"SELECT data FROM {self.table_name} WHERE id=?", (self.events[row_id][0],)
             ).fetchone()
             e = json.loads(data[0])
         finally:
@@ -1233,7 +1275,13 @@ class Window(QMainWindow):
         self.trace.image = QPixmap()
         self.trace.empty_text = "Carregando quadro do vídeo original…"
         self.zoom.clear()
-        self.trace.track = e["trajetoria"]
+        if "caixa" in e:
+            # Episódio: contorno da área que se mexeu.
+            x0, y0, x1, y1 = e["caixa"]
+            f = e["frame"]
+            self.trace.track = [[f, x0, y0], [f, x1, y0], [f, x1, y1], [f, x0, y1], [f, x0, y0]]
+        else:
+            self.trace.track = e["trajetoria"]
         if "original" in e and (self.folder / e["original"]).exists():
             self.trace.image = QPixmap(str(self.folder / e["original"]))
             self.zoom.setPixmap(
@@ -1257,6 +1305,15 @@ class Window(QMainWindow):
             else:
                 self.trace.empty_text = "Vídeo original não encontrado."
         self.trace.update()
+        if "caixa" in e:
+            self.detail.setText(
+                f"Episódio de movimento de {e['duracao']:.1f} s • "
+                f"{e['horario']} → {e['horario_fim'][11:]} • área de pico {e['area']} px² • "
+                f"{e['quadros']} quadros com movimento grande. Abra o clipe e procure, "
+                "na área marcada, insetos pousados ou voando por perto. "
+                "Confirmar = viu algo; Falso positivo = nada relevante."
+            )
+            return
         extra = ""
         if "retidao" in e:
             extra += f" • coerência {e['retidao']:.0%} • contraste {e['contraste']}"
@@ -1279,9 +1336,17 @@ class Window(QMainWindow):
         self.trace.image = QPixmap.fromImage(
             QImage(image.data, w, h, image.strides[0], QImage.Format_BGR888).copy()
         )
-        x, y = self.current["x"], self.current["y"]
-        left, top = max(0, x - 48), max(0, y - 48)
-        patch = self.trace.image.copy(left, top, min(97, w - left), min(97, h - top))
+        if "caixa" in self.current:
+            # Episódio: amplia a área que se mexeu, com uma margem.
+            x0, y0, x1, y1 = self.current["caixa"]
+            left, top = max(0, x0 - 16), max(0, y0 - 16)
+            patch = self.trace.image.copy(
+                left, top, min(w, x1 + 16) - left, min(h, y1 + 16) - top
+            )
+        else:
+            x, y = self.current["x"], self.current["y"]
+            left, top = max(0, x - 48), max(0, y - 48)
+            patch = self.trace.image.copy(left, top, min(97, w - left), min(97, h - top))
         self.zoom.setPixmap(
             patch.scaled(270, 230, Qt.KeepAspectRatio, Qt.FastTransformation)
         )
@@ -1306,7 +1371,7 @@ class Window(QMainWindow):
         try:
             with db:
                 db.executemany(
-                    "UPDATE events SET status=? WHERE id=?",
+                    f"UPDATE {self.table_name} SET status=? WHERE id=?",
                     [(status, self.events[r][0]) for r in rows],
                 )
         finally:
@@ -1314,14 +1379,19 @@ class Window(QMainWindow):
         for r in rows:
             self.listing.item(r, 5).setText(status)
         if len(rows) > 1:
-            self.status.setText(
-                f"{len(rows)} ocorrências marcadas como {LABELS[status]}. "
-                "Clique em Treinar modelo para o filtro aprender com elas."
-            )
+            self.status.setText(f"{len(rows)} {self.marked(status)}")
         elif advance and n + 1 < self.listing.rowCount():
             self.jump(n + 1)
         elif advance and self.page_next.isEnabled():
             self.page_review(1)
+
+    def marked(self, status):
+        if self.episodes:
+            return f"episódios marcados como {LABELS[status]}."
+        return (
+            f"ocorrências marcadas como {LABELS[status]}. "
+            "Clique em Treinar modelo para o filtro aprender com elas."
+        )
 
     def mark_all(self):
         """Marca todas as ocorrências do filtro atual, em todas as páginas."""
@@ -1330,7 +1400,9 @@ class Window(QMainWindow):
         where, params = self.criteria()
         db = session.connect(self.folder)
         try:
-            total = db.execute(f"SELECT count(*) FROM events WHERE {where}", params).fetchone()[0]
+            total = db.execute(
+                f"SELECT count(*) FROM {self.table_name} WHERE {where}", params
+            ).fetchone()[0]
         finally:
             db.close()
         status = self.choose_mark(total) if total else None
@@ -1340,15 +1412,12 @@ class Window(QMainWindow):
         try:
             with db:
                 changed = db.execute(
-                    f"UPDATE events SET status=? WHERE {where}", (status, *params)
+                    f"UPDATE {self.table_name} SET status=? WHERE {where}", (status, *params)
                 ).rowcount
         finally:
             db.close()
         self.refresh()
-        self.status.setText(
-            f"{changed} ocorrências marcadas como {LABELS[status]}. "
-            "Clique em Treinar modelo para o filtro aprender com elas."
-        )
+        self.status.setText(f"{changed} {self.marked(status)}")
 
     def choose_mark(self, total):
         box = QMessageBox(self)
@@ -1381,18 +1450,22 @@ class Window(QMainWindow):
             self.open_clip(self.folder / event["clipe"], event)
             return
         key = self.events[n][0]
-        folder = self.folder
+        folder, table_name = self.folder, self.table_name
+        # Arquivos dos episódios têm prefixo próprio: os ids das duas tabelas se repetem.
+        name = f"episodio_{key}" if self.episodes else key
 
         def generate(worker):
             db = session.connect(folder)
             try:
-                payload = db.execute("SELECT data FROM events WHERE id=?", (key,)).fetchone()
+                payload = db.execute(
+                    f"SELECT data FROM {table_name} WHERE id=?", (key,)
+                ).fetchone()
                 current = json.loads(payload[0])
                 videos, _, _, _ = session.info(db)
-                current.update(report.evidence(folder, key, current, {v.path: v for v in videos}, worker.check))
+                current.update(report.evidence(folder, name, current, {v.path: v for v in videos}, worker.check))
                 with db:
                     db.execute(
-                        "UPDATE events SET data=?,media=1 WHERE id=?",
+                        f"UPDATE {table_name} SET data=?,media=1 WHERE id=?",
                         (json.dumps(current), key),
                     )
                 return current
@@ -1404,7 +1477,11 @@ class Window(QMainWindow):
                 self.show_event()
             self.open_clip(folder / current["clipe"], current)
 
-        self.launch(generate, open_clip, "Gerando clipe da ocorrência…")
+        self.launch(
+            generate,
+            open_clip,
+            "Gerando clipe do episódio…" if self.episodes else "Gerando clipe da ocorrência…",
+        )
 
     def open_clip(self, path, event):
         try:
