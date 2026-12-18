@@ -35,6 +35,8 @@ FEATURES = [
     "variacao_passo",
     "curva_media",
     "coerencia",
+    "fracao_corpo",
+    "zona_corpo",
 ]
 
 
@@ -73,6 +75,8 @@ def features(event):
         spread,
         sum(turns) / len(turns) if turns else 0.0,
         event.get("retidao", missing),
+        event.get("corpo", missing),
+        event.get("zona_corpo", missing),
     ]
 
 
@@ -113,6 +117,8 @@ def collect(root):
 class Model:
     def __init__(self, data):
         self.data = data
+        # Modelos de versões anteriores usam só parte das medidas atuais.
+        self.columns = [FEATURES.index(name) for name in data["atributos"]]
         self.mean = np.array(data["media"])
         self.scale = np.array(data["escala"])
         self.weights = np.array(data["pesos"])
@@ -123,7 +129,7 @@ class Model:
         if not path.exists():
             return None
         data = json.loads(path.read_text(encoding="utf8"))
-        if data.get("atributos") != FEATURES:
+        if not data.get("atributos") or not set(data["atributos"]) <= set(FEATURES):
             return None  # modelo de outra versão: precisa de novo treino
         return cls(data)
 
@@ -136,6 +142,7 @@ class Model:
         return float(self.predict(np.array([features(event)], float))[0])
 
     def predict(self, matrix):
+        matrix = np.asarray(matrix, float)[:, self.columns]
         return predict(matrix, self.mean, self.scale, self.weights, self.bias)
 
 

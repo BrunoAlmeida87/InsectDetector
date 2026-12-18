@@ -408,6 +408,10 @@ class Window(QMainWindow):
             ("clutter", "Ignorar áreas com movimento constante",
              "Não inicia trajetórias onde há candidatos quase sempre: pixels quentes, "
              "reflexos, vegetação."),
+            ("body", "Ignorar movimento junto a objetos grandes",
+             "Memória de movimento grande: onde algo maior que um inseto se mexeu "
+             "(pessoa, mão, roupa, cortina), não inicia trajetórias por 1,5 s antes "
+             "e depois. Um inseto que passe ali nesse instante também é ignorado."),
             ("difference", "Diferença de quadros", ""),
             ("background", "Subtração de fundo", ""),
             ("flow", "Fluxo óptico", ""),

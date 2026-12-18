@@ -122,6 +122,8 @@ def export(db, folder):
         "contraste",
         "duracao",
         "residuo",
+        "corpo",
+        "zona_corpo",
         "original",
         "ampliada",
         "clipe",

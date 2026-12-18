@@ -49,6 +49,44 @@ class FalseAlerts(Base):
         self.assertGreaterEqual(found, int(old["insetos"].split("/")[0]))
         self.assertGreaterEqual(found, 3)
 
+    def test_crib_large_motion_memory(self):
+        """Mão, dedos e cobertor de uma criança não viram ocorrências (primeiros 24 s)."""
+        from dataclasses import replace
+
+        path = self.root / "20260101_230000.mp4"
+        truth = benchmark.render(path, frames=360, seed=31, baby=True)
+        visible = [t for t in truth if t[0] < 360]
+        without = benchmark.evaluate(path, visible, replace(Settings(gpu=False), body=False))
+        memory = benchmark.evaluate(path, visible, Settings(gpu=False))
+        self.assertGreaterEqual(without["falsos"], 3)
+        self.assertEqual(memory["falsos"], 0)
+        self.assertEqual(memory["insetos"], without["insetos"])
+
+    def test_large_motion_memory_and_constant_motion(self):
+        """A memória cobre o objeto grande, não o resto, e se desliga onde tudo balança."""
+        d = Detector(Settings())
+        yy, xx = np.mgrid[0:240, 0:320]
+        for i in range(400):
+            frame = np.full((240, 320), 40, np.float32)
+            # "Mão" de borda suave que se mexe devagar, só nos quadros 100–130.
+            # Precisa ter mais pixels em movimento que o maior inseto (400 px²).
+            moving = 100 <= i < 130
+            hx = 75 + (4 * np.sin((i - 100) * 0.3) if moving else 0)
+            hy = 120 + (3 * np.sin((i - 100) * 0.2) if moving else 0)
+            frame += 60 * np.exp(-((((xx - hx) / 34) ** 2 + ((yy - hy) / 22) ** 2) ** 2))
+            # Cortina de borda suave que balança devagar e sem parar, à direita.
+            cx = 260 + 5 * np.sin(i * 0.35)
+            frame += 50 * np.exp(-((((xx - cx) / 30) ** 2 + ((yy - 120) / 70) ** 2) ** 2))
+            d.step(np.clip(frame, 0, 255).astype(np.uint8), i, i / 15)
+            if i == 115:
+                near = d.body_time >= i / 15 - 1.5
+                self.assertTrue(near[120 // 16, 75 // 16])  # sobre a mão
+                self.assertFalse(near[120 // 16, 170 // 16])  # longe dela
+        # Depois de ~25 s balançando, a cortina não é mais tratada como corpo:
+        # a memória continua valendo só para movimento de vez em quando.
+        self.assertGreater(d.body_level[120 // 16, 230 // 16], 0.6)
+        self.assertLess(d.body_level[120 // 16, 75 // 16], 0.6)
+
     def test_static_hot_pixel_and_jitter(self):
         """Pixel quente piscando e tremor no lugar não viram ocorrência."""
         rng = np.random.default_rng(3)
@@ -102,7 +140,9 @@ class Sessions(Base):
         session.create(folder, vs, Settings(gpu=False, workers=3), begin, end)
 
         def stop(fraction, message):
-            if 0.2 < fraction < 0.85:
+            # O progresso chega a cada 0,25 s e a análise toda dura menos de 1 s:
+            # cancela no primeiro relatório com a análise já em andamento.
+            if 0 < fraction < 0.85:
                 raise session.Cancelled()
 
         with self.assertRaises(session.Cancelled):
@@ -199,6 +239,21 @@ class Learning(Base):
         statuses = dict(db.execute("SELECT status,count(*) FROM events GROUP BY status").fetchall())
         self.assertEqual(statuses, {learning.FILTERED: 10, "Descartada": 30})
         db.close()
+
+        # Modelo treinado antes das medidas novas continua valendo.
+        old = dict(model.data)
+        keep = [k for k, name in enumerate(learning.FEATURES)
+                if name not in ("fracao_corpo", "zona_corpo")]
+        old["atributos"] = [learning.FEATURES[k] for k in keep]
+        for key in ("media", "escala", "pesos"):
+            old[key] = [model.data[key][k] for k in keep]
+        legacy = learning.Model(old)
+        self.assertAlmostEqual(legacy.probability(straight), model.probability(straight), 2)
+        (self.root / "velho.json").write_text(json.dumps(old))
+        self.assertIsNotNone(learning.Model.load(self.root / "velho.json"))
+        old["atributos"] = old["atributos"][:-1] + ["medida_desconhecida"]
+        (self.root / "velho.json").write_text(json.dumps(old))
+        self.assertIsNone(learning.Model.load(self.root / "velho.json"))
 
     def test_model_filters_new_analysis(self):
         p = self.root / "20260101_235955.mp4"
@@ -306,7 +361,7 @@ class Interface(Base):
 
         from insect.ui import Window
 
-        app = QApplication.instance() or QApplication([])
+        QApplication.instance() or QApplication([])
         win = Window(self.root)
         try:
             folder = self.root / "lote"
